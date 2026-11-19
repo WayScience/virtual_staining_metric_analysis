@@ -57,6 +57,10 @@ def profile_collections(reference, variants, output, profiler, *, channels=None,
     channels = list(channels)
     if not channels or len(channels) != len(set(channels)):
         raise ValueError('Select nonempty distinct channels common to all sources')
+    if crop_policy is None:
+        crop_policy = CropPolicy()
+    elif not isinstance(crop_policy, CropPolicy):
+        raise TypeError('crop_policy must be a CropPolicy or None')
     crop_descriptor = crop_policy.descriptor()
     description = json.loads(json.dumps(profiler.describe(), allow_nan=False))
     if workers > 1 and description['name'] != 'cp_measure':
@@ -64,10 +68,6 @@ def profile_collections(reference, variants, output, profiler, *, channels=None,
     names = description['feature_names']
     if not names or len(names) != len(set(names)) or description['input_scope'] not in ('patch', 'full_fov'):
         raise ValueError('Invalid profiler feature names/input_scope')
-    if crop_policy is None:
-        crop_policy = CropPolicy()
-    else:
-        raise NotImplementedError('Custom crop policies are not supported')
     
     feature_set_id = 'features_' + digest([description, crop_descriptor if description['input_scope'] == 'patch' else None])[:24]
     source_specs = []

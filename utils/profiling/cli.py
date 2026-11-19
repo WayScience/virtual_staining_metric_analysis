@@ -13,14 +13,16 @@ from .runner import profile_collections
 from .sampling import SamplingPolicy
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description='Reference-anchored feature profiling')
     sub = parser.add_subparsers(dest='command', required=True)
     for command in ('morphem', 'cp'):
         profile = sub.add_parser(command)
-        profile.add_argument('--reference', required=True)
-        profile.add_argument('--variants', nargs='*', default=[])
-        profile.add_argument('--output', required=True)
+        profile.add_argument('--config', help='Project YAML; paths resolve relative to that file')
+        profile.add_argument('--reference', help='Override the configured PedCP reference')
+        profile.add_argument('--variants', nargs='*', default=None,
+                     help='Default: discover blur pilot; empty flag: reference only')
+        profile.add_argument('--output', help='Override the configured profiler output')
         profile.add_argument('--channels', nargs='+')
         profile.add_argument('--crop-size', type=int, default=128)
         profile.add_argument('--batch-size', type=int, default=128)
@@ -31,7 +33,7 @@ def main():
         sampling = profile.add_mutually_exclusive_group()
         sampling.add_argument('--max-instances-per-stratum', type=int)
         sampling.add_argument('--sampling-plan')
-        profile.add_argument('--strata', nargs='+', default=['cell_type', 'seeding_density', 'plate'])
+        profile.add_argument('--strata', nargs='+', default=['cell_line', 'seeding_density', 'plate'])
         profile.add_argument('--instance-seed', type=int, default=42)
         profile.add_argument('--sampling-allocation', choices=['fov_balanced', 'uniform_instances'], default='fov_balanced')
         if command == 'morphem':
@@ -50,12 +52,25 @@ def main():
     compare = sub.add_parser('compare')
     compare.add_argument('--run', required=True)
     compare.add_argument('--output', required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.command == 'compare':
         print(f'Wrote {write_comparisons(args.run, args.output)} matched observations')
         return
+    paths = None
+    if (args.config is not None or args.reference is None or args.output is None
+            or args.variants is None):
+        from utils.pedcp_workflow import WorkflowPaths
+        from utils.project_config import load_project_config
+        paths = WorkflowPaths(load_project_config(args.config))
+        args.reference = args.reference or paths.reference
+        args.output = args.output or (paths.cp_profiles if args.command == 'cp'
+                                      else paths.morphem_profiles)
     reference = MicroscopyCollection(args.reference)
-    variants = [MicroscopyCollection(path) for path in args.variants]
+    if args.variants is None:
+        from utils.pedcp_workflow import discover_blur_variants
+        variants = discover_blur_variants(reference, paths.blur, args.channels)
+    else:
+        variants = [MicroscopyCollection(path) for path in args.variants]
     common = set.intersection(*(set(s.spec['items']) for s in [reference, *variants]))
     ids = Path(args.fov_ids_file).read_text().splitlines() if args.fov_ids_file else sorted(common)
     if args.limit is not None:

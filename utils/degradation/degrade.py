@@ -1,4 +1,8 @@
-"""Reference collection -> callable transform -> immutable derived collection."""
+"""
+Orchestator for applying degradation transforms to some image data. 
+Reference collection + callable transform -> derived collection.
+"""
+
 from __future__ import annotations
 
 import os
@@ -13,15 +17,35 @@ from utils.fov_ingestion.collection import MicroscopyCollection
 from utils.fov_ingestion.writer import ShardPayload, digest, run_collection
 
 
-def degrade_collection(reference, output, transform: TransformSpec, *, channels=None,
-                       fov_ids=None, workers=1, dry_run=False):
-    """Write one variant. Transform must preserve coordinates and raw intensity units.
+def degrade_collection(
+    reference: MicroscopyCollection | str, 
+    output: str | Path, 
+    transform: TransformSpec, 
+    *, 
+    channels: list[str] | None = None,
+    fov_ids: list[str] | None = None, 
+    workers: int = 1, 
+    dry_run: bool = False
+) -> pd.DataFrame | None:
+    """
+    Write one variant. Transform must preserve coordinates and raw intensity units.
 
     function(image_float32, *, rng, **parameters) returns a finite, same-shape
     array. Masks are linked, never transformed. Each image gets an independent
     reproducible RNG. Use a new implementation version whenever code changes.
+
+    :param reference: Original microscopy collection.
+    :param output: Directory to write degraded collection.
+    :param transform: Transform specification.
+    :param channels: Channels to degrade.
+    :param fov_ids: Field of view IDs to process.
+    :param workers: Number of parallel workers.
+    :param dry_run: If True, do not write output, just return planned operations.
+    :return: DataFrame summarizing the planned degradation.
     """
     ref = reference if isinstance(reference, MicroscopyCollection) else MicroscopyCollection(reference)
+
+    # Validate reference and output directories.
     if ref.spec.get('kind') == 'degradation':
         raise ValueError('Supply the original reference, not a degraded collection')
     output = Path(output).resolve()
@@ -32,22 +56,30 @@ def degrade_collection(reference, output, transform: TransformSpec, *, channels=
     ids = list(ref.fovs.fov_id if fov_ids is None else fov_ids)
     if not ids or len(ids) != len(set(ids)) or set(ids) - set(ref.spec['items']):
         raise ValueError('Select nonempty, unique FOV IDs from the reference')
+
+    # Prepare degradation id to uniquely identify this variant.
     descriptor = transform.descriptor()  # Snapshot caller-owned dictionaries.
     variant_id = 'variant_' + digest(descriptor)[:24]
     dataset_id = ref.spec['dataset_id'] + ':' + variant_id
     selected = ref.images.loc[ref.images.fov_id.isin(ids) & ref.images.role.eq('intensity')]
     channels = sorted(selected.channel.unique()) if channels is None else list(channels)
+
+    # Validate channels foundable in reference images against requested 
+    # degradation channels.
     if not channels or len(channels) != len(set(channels)):
         raise ValueError('Select distinct, nonempty channels')
     for fov_id in ids:
         records = ref.images.loc[ref.images.fov_id.eq(fov_id)]
         found = set(records.loc[records.role.eq('intensity'), 'channel'])
         if set(channels) - found:
-            raise ValueError(f'{fov_id}: missing requested channels')
+            raise ValueError(f'{fov_id}: missing requested channels {sorted(set(channels) - found)}; '
+                             f'available channels: {sorted(found)}')
         if set(records.loc[records.role.eq('labels'), 'channel']) != {'cells', 'nuclei'}:
             raise ValueError(f'{fov_id}: requires reference cells and nuclei')
         if not records.loc[records.role.eq('intensity'), 'intensity_scale'].eq('raw').all():
             raise ValueError('This runner expects raw-scale reference intensities')
+    
+    # Compute relative path from output to reference root.
     relative_ref = os.path.relpath(ref.root, output)
     spec = {
         'version': 'degrade-v1', 'kind': 'degradation', 'dataset_id': dataset_id,
@@ -59,18 +91,30 @@ def degrade_collection(reference, output, transform: TransformSpec, *, channels=
     if dry_run:
         return pd.DataFrame({'fov_id': ids, 'variant_id': variant_id, 'channels': [channels] * len(ids)})
 
-    def produce(fov_id):
+    def produce(fov_id: str) -> ShardPayload:
+        """
+        Produce shard (containing degraded images for a single field of view)
+            to be supplied to the writer
+        """
+
         start = time.perf_counter()
         reference_rows = ref.images.loc[ref.images.fov_id.eq(fov_id)]
         planes = ref.read_fov(fov_id, channels=channels, include_masks=False)
         read_seconds = time.perf_counter() - start
         arrays, registry, seeds = {}, [], {}
         start = time.perf_counter()
+
+        # Iterate over each intensity channel of the reference rows for the current field of view.
         for row in reference_rows.loc[reference_rows.role.eq('intensity') & reference_rows.channel.isin(channels)].to_dict('records'):
             reference_id = row['image_id']
-            image_id = 'img_' + digest([reference_id, variant_id])[:24]
+
+            # degraded fov id from original image id and transform
+            image_id = 'img_' + digest([reference_id, variant_id])[:24]            
+            # Deterministic seed for the transformation based on the base seed, reference image ID, and variant ID.
             seed = int(digest([descriptor['base_seed'], reference_id, variant_id])[:16], 16)
             source = planes[('intensity', row['channel'])]
+            
+            # Convert the source image to a float32 for processing
             image = np.array(source, dtype=np.float32, copy=True)
             if not np.isfinite(image).all():
                 raise ValueError(f'Cannot represent source as finite float32: {reference_id}')
@@ -86,11 +130,16 @@ def degrade_collection(reference, output, transform: TransformSpec, *, channels=
                              'dtype': 'float32', 'intensity_scale': 'raw',
                              'ome_arrow_uri': f'fovs/{fov_id}/pixels.ome-arrow'})
         transform_seconds = time.perf_counter() - start
+        
+        # Append label rows to the registry without modification, 
+        #   maintaining references to the original dataset.
         for row in reference_rows.loc[reference_rows.role.eq('labels')].to_dict('records'):
             # Same mask image IDs; pointers remain valid when the whole tree is moved.
             registry.append({**row, 'reference_dataset_id': ref.spec['dataset_id'],
                              'variant_id': 'reference',
                              'ome_arrow_uri': os.path.relpath(ref.root / row['ome_arrow_uri'], output)})
+        
+        # Retrieve object and relationship tables for the current field of view.
         objects, relationships = ref.object_tables(fov_id)
         fov = ref.fovs.loc[ref.fovs.fov_id.eq(fov_id)].copy()
         fov['dataset_id'] = dataset_id
@@ -98,6 +147,7 @@ def degrade_collection(reference, output, transform: TransformSpec, *, channels=
         fov['variant_id'] = variant_id
         if (ref.root / '_SUCCESS').read_text().strip() != ref.fingerprint:
             raise RuntimeError('Reference changed during generation')
+        
         return ShardPayload(
             arrays=arrays, registry=pd.DataFrame(registry), fov=fov,
             objects=objects, relationships=relationships,

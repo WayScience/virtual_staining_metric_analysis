@@ -10,7 +10,7 @@ from utils.fov_ingestion.writer import digest
 @dataclass(frozen=True)
 class SamplingPolicy:
     max_per_stratum: int
-    strata: tuple[str, ...] = ('cell_type', 'seeding_density', 'plate')
+    strata: tuple[str, ...] = ('cell_line', 'seeding_density', 'plate')
     seed: int = 42
     allocation: str = 'fov_balanced'
 
