@@ -7,7 +7,7 @@ name = "virtual-staining-metric-analysis"
 version = "0.1.0"
 description = "Metrics analysis surrounding virtual staining model evaluation contexts."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "jupyter",
     "ipython",
