@@ -31,32 +31,36 @@ class WorkflowPaths:
         return self.reference.parent / "degradation" / "full"
 
     @property
+    def profiling(self) -> Path:
+        return self.reference.parent / "profiling" / "production"
+
+    @property
     def morphem_profiles(self) -> Path:
-        return self.reference.parent / "profiling" / "morphem_blur_pilot"
+        return self.profiling / "morphem"
 
     @property
     def cp_profiles(self) -> Path:
-        return self.reference.parent / "profiling" / "cp_blur_pilot"
+        return self.profiling / "cp"
 
     @property
     def morphem_embedding(self) -> Path:
-        return self.morphem_profiles.parent / "morphem_blur_balanced_all_cell_types"
+        return self.profiling.parent / "morphem_blur_balanced_all_cell_types"
 
     @property
     def morphem_per_channel(self) -> Path:
-        return self.morphem_profiles.parent / "morphem_blur_per_channel"
+        return self.profiling.parent / "morphem_blur_per_channel"
 
     @property
     def cp_embedding(self) -> Path:
-        return self.cp_profiles / "analysis_embedding"
+        return self.profiling.parent / "cp_blur_pilot" / "analysis_embedding"
 
     @property
     def cp_per_channel(self) -> Path:
-        return self.cp_profiles / "analysis_embedding_per_channel"
+        return self.profiling.parent / "cp_blur_pilot" / "analysis_embedding_per_channel"
 
     @property
     def cp_single_cell(self) -> Path:
-        return self.cp_profiles / "analysis_single_cell_knn_pilot"
+        return self.profiling.parent / "cp_blur_pilot" / "analysis_single_cell_knn_pilot"
 
 
 def discover_blur_variants(reference, root, channels=None) -> list[MicroscopyCollection]:
@@ -124,11 +128,13 @@ def discover_blur_variants(reference, root, channels=None) -> list[MicroscopyCol
     return [matches[level][0] for level in expected]
 
 
-def discover_degradation_variants(reference, root):
+def discover_degradation_variants(reference, root, families=None):
     """Open the production catalog by readable name and validate its semantics.
 
     Dependency versions may differ from today's environment; saved implementation
     and parameters must still match. No hash-directory guessing or pilot mixing.
+    Optional families select complete families in canonical catalog order. The
+    default retains the exact all-36 contract used by degradation reporting.
     """
     from utils.degradation.transforms import degradation_specs
 
@@ -137,8 +143,16 @@ def discover_degradation_variants(reference, root):
         if isinstance(reference, MicroscopyCollection)
         else MicroscopyCollection(reference)
     )
+    catalog = degradation_specs()
+    available = {spec.name for _, spec in catalog}
+    if families is not None:
+        families = [families] if isinstance(families, str) else list(families)
+        if not families or len(families) != len(set(families)) or set(families) - available:
+            raise ValueError(f"Select distinct production families from {sorted(available)}")
     variants = []
-    for level, wanted in degradation_specs():
+    for level, wanted in catalog:
+        if families is not None and wanted.name not in families:
+            continue
         path = Path(root) / wanted.name / level
         collection = MicroscopyCollection(path)
         descriptor = collection.spec.get("transform", {})
