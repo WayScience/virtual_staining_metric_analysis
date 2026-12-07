@@ -1,4 +1,4 @@
-"""Streaming feature-table writer; separate from the image dataset writer."""
+"""Streaming feature-table writer for profiling outputs."""
 
 import json
 import os
@@ -45,30 +45,34 @@ def atomic_json(path, value):
 
 
 @contextmanager
-def run_lock(output, spec):
+def locked_output(output, filename, spec, lock_name):
+    """Allow a single writer to initialize or resume a matching output directory."""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    lock = output / ".profile.lock"
-    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    lock = output / lock_name
+    with lock.open("x") as stream:
+        stream.write(str(os.getpid()))
     try:
-        os.write(fd, str(os.getpid()).encode())
-    finally:
-        os.close(fd)
-    try:
-        config = output / "run.json"
+        config = output / filename
         if config.exists():
             if json.loads(config.read_text()) != spec:
                 raise ValueError(
-                    "Profiling output has different inputs/configuration; use a new directory"
+                    f"{output}: inputs or settings changed. Choose a new output directory."
                 )
+        elif any(path != lock for path in output.iterdir()):
+            raise ValueError(f"Nonempty output without {filename}")
         else:
-            if [p for p in output.iterdir() if p != lock]:
-                raise ValueError("Nonempty output without run.json")
             atomic_json(config, spec)
-        (output / "_SUCCESS").unlink(missing_ok=True)
         yield
     finally:
         lock.unlink()
+
+
+@contextmanager
+def run_lock(output, spec):
+    with locked_output(output, "run.json", spec, ".profile.lock"):
+        (Path(output) / "_SUCCESS").unlink(missing_ok=True)
+        yield
 
 
 def feature_table(observations, values, context, *, common, schema, description):

@@ -1,9 +1,4 @@
-"""CellProfiler-style object measurements using the pinned cp-measure API.
-
-Full intensity planes preserve the package's FOV-level operations. Only selected
-objects enter its measurement masks; labels are compacted without changing the
-canonical object IDs. No segmentation or per-object intensity scaling is done.
-"""
+"""CellProfiler-style object measurements using the cp-measure API."""
 
 import json
 import uuid
@@ -18,20 +13,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from . import recipe
 from .api import FeatureBatch
 
 GEOMETRY = ("sizeshape", "zernike", "feret")
 
 
 def logged_cp_batches(batches, path, context):
-    """Wrap sequential CP iteration only; restore warning handlers before each yield.
-
-    Each record aggregates identical emitted warnings within one next() call.
-    Counts are warning emissions, not counts of affected cells or NaN features.
-    Exceptions propagate, including after warnings were logged. Other warning
-    categories retain their usual console destination. This wrapper assumes the
-    existing single-threaded profiler runner; do not use for concurrent threads.
-    """
+    """Log repeated CP runtime warnings per batch, including when measurement fails."""
     path = Path(path)
     iterator = iter(batches)
     attempt_id = uuid.uuid4().hex
@@ -123,17 +112,15 @@ class CPMeasureProfiler:
     def __init__(
         self,
         *,
-        compartments=("nuclei", "cells"),
-        families=None,
-        texture_scales=(3,),
-        gray_levels=256,
-        include_pairs=True,
+        compartments=recipe.COMPARTMENTS,
+        families=recipe.CP_FAMILIES,
+        texture_scales=recipe.TEXTURE_SCALES,
+        gray_levels=recipe.GRAY_LEVELS,
+        include_pairs=recipe.CHANNEL_PAIRS,
     ):
         import cp_measure
         from cp_measure.bulk import get_core_measurements, get_correlation_measurements
 
-        if version("cp-measure") != "0.3.0":
-            raise ValueError("This adapter is validated with cp-measure==0.3.0")
         cp_measure.set_accelerator(None)
         self.compartments = tuple(compartments)
         if (
@@ -184,7 +171,10 @@ class CPMeasureProfiler:
             "gray_levels": gray_levels,
             "include_pairs": include_pairs,
         }
-        # Discover the exact scalar schema from the installed, pinned functions.
+        self._build_catalog()
+
+    def _build_catalog(self):
+        """Measure two example objects to establish a stable column order."""
         mask = np.zeros((64, 64), np.int32)
         mask[8:26, 9:27] = 1
         mask[35:55, 32:55] = 2
@@ -211,6 +201,9 @@ class CPMeasureProfiler:
                     }
                 )
         self.indices = {r["feature_name"]: r["feature_index"] for r in self.catalog}
+        self.by_scope = {}
+        for key, (scope, _, function) in self.functions.items():
+            self.by_scope.setdefault(scope, []).append((key, function))
 
     def describe(self):
         return {
@@ -261,49 +254,28 @@ class CPMeasureProfiler:
             objects = context.objects.loc[
                 context.objects.compartment.eq(compartment) & context.objects.object_id.isin(ids)
             ].sort_values("object_id")
-            if objects.empty:
-                continue
             if set(ids) - set(objects.object_id):
                 raise ValueError("A selected anchor references a missing object")
+            if objects.empty:
+                continue
             mask = compact_labels(context.masks[compartment], objects.label.to_numpy())
             scopes = [("geometry", [])]
             scopes += [("single_channel", [c]) for c in images]
             scopes += [("channel_pair", list(pair)) for pair in combinations(images, 2)]
             for scope, channels in scopes:
-                functions = [
-                    (key, fn) for key, (kind, _, fn) in self.functions.items() if kind == scope
-                ]
+                functions = self.by_scope.get(scope)
                 if not functions:
                     continue
-                values = np.full((len(objects), len(self.catalog)), np.nan, dtype=np.float64)
-                for key, fn in functions:
-                    try:
-                        if scope == "channel_pair":
-                            result = fn(images[channels[0]], images[channels[1]], mask)
-                        else:
-                            result = fn(mask, images[channels[0]] if channels else None)
-                    except Exception as error:
-                        raise RuntimeError(
-                            f"CP failed: FOV={context.fov_id}, compartment={compartment}, channels={channels}, family={key}"
-                        ) from error
-                    if sorted(result) != self.keys[key]:
-                        raise ValueError(f"CP schema changed in {key}")
-                    for name in self.keys[key]:
-                        vector = np.asarray(result[name], dtype=np.float64)
-                        if vector.shape != (len(objects),):
-                            raise ValueError(
-                                f"CP object alignment/shape mismatch in {key}/{name}: {vector.shape}"
-                            )
-                        values[:, self.indices[f"{key}::{name}"]] = vector
-                # CP can legitimately produce undefined divisions for empty signal.
-                with np.errstate(over="ignore", invalid="ignore"):
-                    values = values.astype(np.float32)
-                if np.isinf(values).any():
-                    warnings.warn(
-                        f"{context.fov_id}/{compartment}/{channels}: infinite CP values recorded as NaN",
-                        stacklevel=2,
-                    )
-                    values[np.isinf(values)] = np.nan
+                values = self._measure(
+                    mask,
+                    images,
+                    scope,
+                    channels,
+                    functions,
+                    len(objects),
+                    context.fov_id,
+                    compartment,
+                )
                 for start in range(0, len(objects), batch_size):
                     block = objects.iloc[start : start + batch_size]
                     observations = pd.DataFrame(
@@ -315,3 +287,36 @@ class CPMeasureProfiler:
                         }
                     )
                     yield FeatureBatch(observations, values[start : start + batch_size])
+
+    def _measure(self, mask, images, scope, channels, functions, n_objects, fov_id, compartment):
+        """Measure one compartment/channel context in catalog column order."""
+        values = np.full((n_objects, len(self.catalog)), np.nan, dtype=np.float64)
+        for key, fn in functions:
+            try:
+                if scope == "channel_pair":
+                    result = fn(images[channels[0]], images[channels[1]], mask)
+                else:
+                    result = fn(mask, images[channels[0]] if channels else None)
+            except Exception as error:
+                raise RuntimeError(
+                    f"CP failed: FOV={fov_id}, compartment={compartment}, channels={channels}, family={key}"
+                ) from error
+            if sorted(result) != self.keys[key]:
+                raise ValueError(f"CP schema changed in {key}")
+            for name in self.keys[key]:
+                vector = np.asarray(result[name], dtype=np.float64)
+                if vector.shape != (n_objects,):
+                    raise ValueError(
+                        f"CP object alignment/shape mismatch in {key}/{name}: {vector.shape}"
+                    )
+                values[:, self.indices[f"{key}::{name}"]] = vector
+        # CP can legitimately produce undefined divisions for empty signal.
+        with np.errstate(over="ignore", invalid="ignore"):
+            values = values.astype(np.float32)
+        if np.isinf(values).any():
+            warnings.warn(
+                f"{fov_id}/{compartment}/{channels}: infinite CP values recorded as NaN",
+                stacklevel=2,
+            )
+            values[np.isinf(values)] = np.nan
+        return values

@@ -1,4 +1,5 @@
-"""Bounded, spawn-based CP FOV workers; parent owns the run lock and manifest."""
+"""Bounded, spawn-based CP FOV workers"""
+
 import json
 import multiprocessing
 import os
@@ -6,11 +7,18 @@ import signal
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Thread
 
 _STATE = None
 _THREAD_LIMIT = None
-_THREAD_VARIABLES = ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
-                     'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS', 'BLIS_NUM_THREADS')
+_THREAD_VARIABLES = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "BLIS_NUM_THREADS",
+)
 
 
 @contextmanager
@@ -30,7 +38,7 @@ def _worker_environment(threads):
                 os.environ[key] = value
 
 
-def _initialize(roots, output, crop_policy, spec, threads, stop_event):
+def _initialize(roots, output, crop_policy, spec, threads, stop_event, events):
     global _STATE, _THREAD_LIMIT
     # Parent handles Ctrl-C, stops submissions and waits for current shards.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -45,27 +53,44 @@ def _initialize(roots, output, crop_policy, spec, threads, stop_event):
     pa.set_cpu_count(threads)
     pa.set_io_thread_count(1)
     sources = [MicroscopyCollection(root) for root in roots]
-    if [s.fingerprint for s in sources] != [s['fingerprint'] for s in spec['sources']]:
-        raise ValueError('Source collections changed before worker startup')
-    profiler = CPMeasureProfiler(**spec['profiler']['settings'])
-    if json.loads(json.dumps(profiler.describe())) != spec['profiler']:
-        raise ValueError('Worker CP configuration differs from parent')
-    _STATE = (sources[0], sources, Path(output), profiler, crop_policy, spec, stop_event)
+    if [s.fingerprint for s in sources] != [s["fingerprint"] for s in spec["sources"]]:
+        raise ValueError("Source collections changed before worker startup")
+    profiler = CPMeasureProfiler(**spec["profiler"]["settings"])
+    if json.loads(json.dumps(profiler.describe())) != spec["profiler"]:
+        raise ValueError("Worker CP configuration differs from parent")
+    _STATE = (sources[0], sources, Path(output), profiler, crop_policy, spec, stop_event, events)
 
 
 def _run(task):
     from concurrent.futures import CancelledError
 
     from .runner import _profile_fov
-    reference, sources, output, profiler, policy, spec, stop_event = _STATE
+
+    reference, sources, output, profiler, policy, spec, stop_event, events = _STATE
     if stop_event.is_set():
-        raise CancelledError('Profiling stopped before FOV')
+        raise CancelledError("Profiling stopped before FOV")
     fid, anchors = task
-    return _profile_fov(fid, reference, sources, output, profiler, policy, spec,
-                        anchors_override=anchors, stop_event=stop_event)
+
+    def notify(fid, record):
+        events.put((fid, record))
+
+    return _profile_fov(
+        fid,
+        reference,
+        sources,
+        output,
+        profiler,
+        policy,
+        spec,
+        anchors_override=anchors,
+        stop_event=stop_event,
+        on_progress=notify,
+    )
 
 
-def parallel_fovs(tasks, reference, sources, output, crop_policy, spec, workers, threads):
+def parallel_fovs(
+    tasks, reference, sources, output, crop_policy, spec, workers, threads, on_progress
+):
     """Yield completed FOV records; at most 2*workers tasks are queued/running.
 
     On failure/Ctrl-C, queued work is cancelled and active workers finish their
@@ -75,15 +100,42 @@ def parallel_fovs(tasks, reference, sources, output, crop_policy, spec, workers,
     # Fail before starting workers if the explicit thread-control dependency is absent.
     import threadpoolctl  # noqa: F401
 
-    ctx = multiprocessing.get_context('spawn')
+    ctx = multiprocessing.get_context("spawn")
     stop_event = ctx.Event()
     tasks = iter(tasks)
     pending = set()
+    # Drain independently while the main thread waits for whole-FOV futures.
+    # Keeping the reader alive through pool shutdown also drains interrupted workers.
+    events = ctx.SimpleQueue()
+    reader_errors = []
+
+    def read_events():
+        while (record := events.get()) is not None:
+            if not reader_errors:
+                try:
+                    on_progress(*record)
+                except Exception as exc:  # noqa: BLE001 -- re-raised after draining the pipe
+                    reader_errors.append(exc)
+
     with _worker_environment(threads):
-        pool = ProcessPoolExecutor(max_workers=workers, mp_context=ctx,
+        pool = ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=ctx,
             initializer=_initialize,
-            initargs=([str(s.root) for s in sources], str(output), crop_policy, spec, threads, stop_event))
+            initargs=(
+                [str(s.root) for s in sources],
+                str(output),
+                crop_policy,
+                spec,
+                threads,
+                stop_event,
+                events,
+            ),
+        )
+        reader = Thread(target=read_events, name="cp-shard-progress", daemon=True)
+        reader.start()
         try:
+
             def submit_one():
                 try:
                     task = next(tasks)
@@ -106,4 +158,11 @@ def parallel_fovs(tasks, reference, sources, output, crop_policy, spec, workers,
             stop_event.set()
             for future in pending:
                 future.cancel()
-            pool.shutdown(wait=True, cancel_futures=True)
+            try:
+                pool.shutdown(wait=True, cancel_futures=True)
+            finally:
+                events.put(None)
+                reader.join()
+                events.close()
+        if reader_errors:
+            raise reader_errors[0]

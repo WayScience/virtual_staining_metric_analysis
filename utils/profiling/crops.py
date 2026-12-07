@@ -7,10 +7,12 @@ import pandas as pd
 
 from utils.fov_ingestion.writer import digest
 
+from . import recipe
+
 
 @dataclass(frozen=True)
 class CropPolicy:
-    size: int = 128
+    size: int = recipe.CROP_SIZE
 
     def descriptor(self):
         if not isinstance(self.size, int) or self.size < 2:

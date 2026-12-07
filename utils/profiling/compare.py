@@ -1,4 +1,6 @@
-"""Matched feature differences, streamed by FOV; no phenotype-loss claim implied."""
+"""
+Exports per-object, per-channel L2 and cosine distances between matched reference and variant MorphEm embeddings.
+"""
 
 import json
 from pathlib import Path
@@ -11,7 +13,12 @@ import pyarrow.parquet as pq
 from utils.fov_ingestion.writer import digest
 
 
-def iter_comparisons(run):
+def iter_comparisons(run: str | Path) -> pd.Generator[pd.DataFrame, None, None]:
+    """
+    Iterate over matched feature comparisons for each FOV in a profiling run.
+
+    :param run: Path to the profiling run directory.
+    """
     run = Path(run)
     spec = json.loads((run / "run.json").read_text())
     if (run / "_SUCCESS").read_text().strip() != digest(spec):
