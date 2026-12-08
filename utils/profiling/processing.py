@@ -1,9 +1,4 @@
-"""
-Profile processing and reference-based feature numerical QC for morphem and cp_measure.
-This is custom because this analysis involves jointly processing
-    reference and degraded profiles and certain QC thresholds needed to be learned from
-    the reference set and then applied to the degraded profiles.
-"""
+"""Reference-based profile QC and preprocessing for CP and Morphem."""
 
 import json
 from pathlib import Path
@@ -16,12 +11,7 @@ from . import recipe
 
 
 def _reference_stats(values):
-    """
-    Compute reference-based statistics
-
-    :param values: 2D array of values with shape (n_samples, n_features)
-    :return: tuple of (median, mean, std, values)
-    """
+    """Median-impute nonfinite reference values before computing mean and std."""
     values = np.array(values, dtype=np.float64, copy=True)
     values[~np.isfinite(values)] = np.nan
     available = np.isfinite(values).any(axis=0)
@@ -33,17 +23,81 @@ def _reference_stats(values):
     return median, mean, std, values
 
 
-def process_profiles(matrix, rows, n_ref, names, backend, folder):
-    """
-    Process profiles with reference-based QC and optional embedding.
+def _filter_reference(ref, columns, features, relative_std, suffix=""):
+    """Record reference statistics and remove invalid or near-constant features."""
+    median, mean, std, filled = _reference_stats(ref)
+    features.loc[columns, ["median", "mean", "std"]] = np.column_stack((median, mean, std))
+    finite = np.isfinite(median) & np.isfinite(mean) & np.isfinite(std)
+    variable = std > relative_std * np.maximum(np.abs(mean), 1)
+    features.loc[columns[~finite], "drop_reason"] = "nonfinite_reference_statistics" + suffix
+    features.loc[columns[finite & ~variable], "drop_reason"] = (
+        "near_zero_reference_variance" + suffix
+    )
+    return finite & variable, (median, mean, std), filled
 
-    :param matrix: 2D array of profile values with shape (n_samples, n_features)
-    :param rows: DataFrame of row metadata
-    :param n_ref: Number of reference rows at the start of the matrix
-    :param names: List of feature names
-    :param backend: Profiling backend, either "cp" or "morphem"
-    :param folder: Directory to write output files
-    :return: Tuple of (clean_rows, clean_matrix, n_ref, names) if embedding is performed, else None
+
+def _prune_correlated(values, columns, missing, features, names, limit):
+    """Greedily prune correlation, preferring less missing then earlier features."""
+    priority = np.argsort(missing[columns], kind="stable")
+    keep = np.ones(len(columns), dtype=bool)
+    with threadpool_limits(limits=4):
+        unit = values / np.linalg.norm(values, axis=0)
+        for position, j in enumerate(priority):
+            if not keep[j]:
+                continue
+            # One correlation vector at a time, never a dense feature-by-feature matrix.
+            correlation = unit.T @ unit[:, j]
+            later = priority[position + 1 :]
+            redundant = later[keep[later] & (np.abs(correlation[later]) >= limit)]
+            keep[redundant] = False
+            features.loc[columns[redundant], "drop_reason"] = "correlated"
+            features.loc[columns[redundant], "correlated_with"] = names[columns[j]]
+    return keep
+
+
+def _batches(n, size):
+    """Yield bounded row slices shared by the missingness, transform and audit passes."""
+    for start in range(0, n, size):
+        yield slice(start, min(start + size, n))
+
+
+def _source_stats(matrix, rows, records, count, batch_size, cp):
+    """Audit the saved float32 profiles, not their float64 intermediates."""
+    for source, record in enumerate(records):
+        norms = np.empty(count, dtype=np.float64)
+        finite_rows = finite_values = extreme = outliers = 0
+        for batch in _batches(count, batch_size):
+            start, stop = source * count + batch.start, source * count + batch.stop
+            block = np.asarray(matrix[start:stop])
+            finite = np.isfinite(block)
+            finite_rows += int(finite.all(axis=1).sum())
+            finite_values += int(finite.sum())
+            norms[batch] = np.linalg.norm(block.astype(np.float64), axis=1)
+            if cp:
+                mask = np.abs(block) > 10
+                extreme += int(mask.sum())
+                outliers += int(mask.any(axis=1).sum())
+                rows.loc[start : stop - 1, "outlier_abs_gt10"] = mask.any(axis=1)
+        total = count * matrix.shape[1]
+        record.update(
+            finite_count=finite_rows, finite_value_count=finite_values, total_value_count=total
+        )
+        percentiles = [0, 50, 95, 99, 100]
+        record.update(
+            zip((f"norm_p{p}" for p in percentiles), np.percentile(norms, percentiles).tolist())
+        )
+        if cp:
+            record.update(fraction_abs_gt10=extreme / total, outlier_count=outliers)
+        if finite_rows != count:
+            raise ValueError("Nonfinite values in saved float32 profiles")
+
+
+def process_profiles(matrix, rows, n_ref, names, backend, folder):
+    """QC source-major paired profiles and save the retained rows and features.
+
+    CP uses reference median imputation, z-scoring and correlation pruning.
+    Morphem retains raw values and drops features constant across all sources.
+    Returns (clean_rows, clean_matrix, kept_names, summary), or None if skipped.
     """
     folder = Path(folder)
     names = list(names)
@@ -59,22 +113,14 @@ def process_profiles(matrix, rows, n_ref, names, backend, folder):
         raise ValueError("Expected reference rows first, followed by nonreference sources")
     for source in range(1, sources):
         keys = ["fov_id", "object_id"]
-        if (
-            not rows.iloc[:n_ref][keys]
-            .reset_index(drop=True)
-            .equals(rows.iloc[source * n_ref : (source + 1) * n_ref][keys].reset_index(drop=True))
-        ):
+        left = rows.iloc[:n_ref][keys].reset_index(drop=True)
+        right = rows.iloc[source * n_ref : (source + 1) * n_ref][keys].reset_index(drop=True)
+        if not left.equals(right):
             raise ValueError("Object identities/order differ between sources")
 
     cp = backend == "cp"
-
-    # CP measure specific QC thresholds
-    feature_limit = recipe.MAX_FEATURE_MISSING
-    object_limit = recipe.MAX_OBJECT_MISSING
-    correlation_limit = recipe.MAX_CORRELATION
-    relative_std = recipe.MIN_RELATIVE_STD
-
-    # Drop highly missing features based on reference (undergraded features)
+    feature_limit, object_limit = recipe.MAX_FEATURE_MISSING, recipe.MAX_OBJECT_MISSING
+    correlation_limit, relative_std = recipe.MAX_CORRELATION, recipe.MIN_RELATIVE_STD
     # Bound temporary batches by element count as well as row count.
     batch_size = max(1, min(8192, 1_000_000 // max(d, 1)))
     ref = np.asarray(matrix[:n_ref], dtype=np.float64)
@@ -97,9 +143,6 @@ def process_profiles(matrix, rows, n_ref, names, backend, folder):
     objects["retained"] = False
     source_qc = []
 
-    # Per-source QC record initialization
-    # 'source' is either the reference (profiled from raw images) or
-    # degraded (profiled from degraded images)
     for source in range(sources):
         record = {
             key: rows.iloc[source * n_ref][key] for key in ("source_id", "source") if key in rows
@@ -122,7 +165,6 @@ def process_profiles(matrix, rows, n_ref, names, backend, folder):
         )
         source_qc.append(record)
 
-    # Initialize the summary dictionary with backend and input information.
     summary = {
         "backend": backend,
         "input_rows": n,
@@ -151,12 +193,12 @@ def process_profiles(matrix, rows, n_ref, names, backend, folder):
         },
     }
 
-    # Internal helper to summarize what is being done during the QC process.
     def audit(status, reason=None):
+        count = int(objects.retained.sum())
         summary.update(
             status=status,
-            retained_objects=int(objects.retained.sum()),
-            retained_rows=int(objects.retained.sum()) * sources,
+            retained_objects=count,
+            retained_rows=count * sources,
             retained_features=int(features.retained.sum()),
         )
         if reason:
@@ -164,98 +206,63 @@ def process_profiles(matrix, rows, n_ref, names, backend, folder):
             pending = ~features.retained & features.drop_reason.isna()
             features.loc[pending, "drop_reason"] = f"group_skipped:{reason}"
         for record in source_qc:
-            record["retained_count"] = int(objects.retained.sum())
-        features.to_parquet(folder / "feature_qc.parquet", index=False)
-        objects.to_parquet(folder / "object_qc.parquet", index=False)
-        pd.DataFrame(source_qc).to_parquet(folder / "source_qc.parquet", index=False)
+            record["retained_count"] = count
+        for name, table in (
+            ("feature", features),
+            ("object", objects),
+            ("source", pd.DataFrame(source_qc)),
+        ):
+            table.to_parquet(folder / f"{name}_qc.parquet", index=False)
         (folder / "qc.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
 
-    # Skip processing if there are no reference rows or no features.
     if not n_ref or not d:
-        audit("skipped", "no_pairs" if not n_ref else "no_features")
-        return None
+        return audit("skipped", "no_pairs" if not n_ref else "no_features")
 
-    # Initialize the array of column indices for features.
+    # First filter reference features, then exclude an object if any source fails QC.
     columns = np.arange(d)
     if cp:
         features.loc[missing > feature_limit, "drop_reason"] = "reference_missingness"
         columns = columns[missing <= feature_limit]
 
-        # Skip if there are too few reference rows after filtering by missingness.
         if n_ref < 2:
-            audit("skipped", "too_few_reference_rows")
-            return None
+            return audit("skipped", "too_few_reference_rows")
 
-        # Compute reference statistics for the remaining columns.
         if len(columns):
-            median, mean, std, _ = _reference_stats(ref[:, columns])
-            features.loc[columns, ["median", "mean", "std"]] = np.column_stack((median, mean, std))
-            finite = np.isfinite(median) & np.isfinite(mean) & np.isfinite(std)
-            variable = std > relative_std * np.maximum(np.abs(mean), 1)
-            features.loc[columns[~finite], "drop_reason"] = "nonfinite_reference_statistics"
-            features.loc[columns[finite & ~variable], "drop_reason"] = (
-                "near_zero_reference_variance"
-            )
-            columns = columns[finite & variable]
+            valid = _filter_reference(ref[:, columns], columns, features, relative_std)[0]
+            columns = columns[valid]
 
     if not len(columns):
-        audit("skipped", "no_features")
-        return None
+        return audit("skipped", "no_features")
 
-    # Compute per-row (object level) missingness
     row_missing = np.empty(n, dtype=np.float64)
-    for start in range(0, n, batch_size):
-        block = np.asarray(matrix[start : start + batch_size])[:, columns]
-        row_missing[start : start + len(block)] = (~np.isfinite(block)).mean(axis=1)
+    for batch in _batches(n, batch_size):
+        row_missing[batch] = (~np.isfinite(np.asarray(matrix[batch])[:, columns])).mean(axis=1)
     max_missing = row_missing.reshape(sources, n_ref).max(axis=0)
 
-    # Determine which objects (rows) are retained based on their maximum missing fraction.
     paired = max_missing <= (object_limit if cp else 0)
     objects["max_missing_fraction"] = max_missing
     objects["retained"] = paired
     count = int(paired.sum())
     if not count or (cp and count < 2):
-        audit("skipped", "no_pairs" if not count else "too_few_reference_rows")
-        return None
+        return audit("skipped", "no_pairs" if not count else "too_few_reference_rows")
+    retained_rows = np.tile(paired, sources)
 
-    # Compute reference statistics after pairing objects.
+    # Refit CP statistics on surviving reference objects; Morphem stays unscaled.
     if cp:
-        median, mean, std, filled = _reference_stats(ref[paired][:, columns])
-        features.loc[columns, ["median", "mean", "std"]] = np.column_stack((median, mean, std))
-        finite = np.isfinite(median) & np.isfinite(mean) & np.isfinite(std)
-        variable = std > relative_std * np.maximum(np.abs(mean), 1)
-        features.loc[columns[~finite], "drop_reason"] = (
-            "nonfinite_reference_statistics_after_pairing"
+        valid, (median, mean, std), filled = _filter_reference(
+            ref[paired][:, columns], columns, features, relative_std, "_after_pairing"
         )
-        features.loc[columns[finite & ~variable], "drop_reason"] = (
-            "near_zero_reference_variance_after_pairing"
-        )
-        valid = finite & variable
         columns, median, mean, std = columns[valid], median[valid], mean[valid], std[valid]
-        standardized = (filled[:, valid] - mean) / std
-        # One correlation vector at a time: no feature-by-feature dense square allocation.
-        priority = np.argsort(missing[columns], kind="stable")
-        keep = np.ones(len(columns), dtype=bool)
-        with threadpool_limits(limits=4):
-            norms = np.linalg.norm(standardized, axis=0)
-            unit = standardized / norms
-            for position, j in enumerate(priority):
-                if not keep[j]:
-                    continue
-                correlation = unit.T @ unit[:, j]
-                correlation[j] = 1.0  # Explicit stable diagonal; never prune the representative.
-                later = priority[position + 1 :]
-                redundant = later[keep[later] & (np.abs(correlation[later]) >= correlation_limit)]
-                keep[redundant] = False
-                features.loc[columns[redundant], "drop_reason"] = "correlated"
-                features.loc[columns[redundant], "correlated_with"] = names[columns[j]]
+        keep = _prune_correlated(
+            (filled[:, valid] - mean) / std, columns, missing, features, names, correlation_limit
+        )
         columns, median, mean, std = columns[keep], median[keep], mean[keep], std[keep]
+        del filled
     else:
         # A dimension constant only in reference may still encode a degradation response.
         low, high = np.full(d, np.inf), np.full(d, -np.inf)
-        for start in range(0, n, batch_size):
-            stop = min(start + batch_size, n)
-            block = np.asarray(matrix[start:stop])[paired[np.arange(start, stop) % n_ref]]
+        for batch in _batches(n, batch_size):
+            block = np.asarray(matrix[batch])[retained_rows[batch]]
             if len(block):
                 low, high = np.minimum(low, block.min(axis=0)), np.maximum(high, block.max(axis=0))
         with np.errstate(over="ignore", invalid="ignore"):
@@ -264,12 +271,9 @@ def process_profiles(matrix, rows, n_ref, names, backend, folder):
         features.loc[low == high, "drop_reason"] = "constant_all_sources"
         columns = columns[low != high]
     if not len(columns):
-        audit("skipped", "no_features")
-        return None
+        return audit("skipped", "no_features")
 
-    # Mark the retained features and prepare the clean matrix and rows for further processing.
     features.loc[columns, "retained"] = True
-    retained_rows = np.tile(paired, sources)
     clean_rows = rows.loc[retained_rows].copy().reset_index(drop=True)
     clean_rows["missing_fraction"] = row_missing[retained_rows]
     if cp:
@@ -281,13 +285,9 @@ def process_profiles(matrix, rows, n_ref, names, backend, folder):
         shape=(len(clean_rows), len(columns)),
     )
 
-    # Fill the clean matrix with the retained data in batches.
     offset = 0
-    for start in range(0, n, batch_size):
-        stop = min(start + batch_size, n)
-        block = np.asarray(matrix[start:stop])[retained_rows[start:stop]][:, columns].astype(
-            np.float64
-        )
+    for batch in _batches(n, batch_size):
+        block = np.asarray(matrix[batch])[retained_rows[batch]][:, columns].astype(np.float64)
         if cp:
             block = (np.where(np.isfinite(block), block, median) - mean) / std
         if not np.isfinite(block).all() or np.any(np.abs(block) > np.finfo(np.float32).max):
@@ -295,47 +295,7 @@ def process_profiles(matrix, rows, n_ref, names, backend, folder):
         clean_matrix[offset : offset + len(block)] = block
         offset += len(block)
     clean_matrix.flush()
-
-    # Compute norms and outlier statistics for each source in the clean matrix.
-    for source, record in enumerate(source_qc):
-        norms = np.empty(count, dtype=np.float64)
-        # Initialize counters for finite rows, finite values, extreme values, and outliers.
-        finite_rows = finite_values = extreme = outliers = 0
-        for first in range(0, count, batch_size):
-            start = source * count + first
-            block = np.asarray(
-                clean_matrix[start : source * count + min(first + batch_size, count)]
-            )
-            finite = np.isfinite(block)
-            finite_rows += int(finite.all(axis=1).sum())
-            finite_values += int(finite.sum())
-            norms[first : first + len(block)] = np.linalg.norm(block.astype(np.float64), axis=1)
-            if cp:
-                mask = np.abs(block) > 10
-                extreme += int(mask.sum())
-                outliers += int(mask.any(axis=1).sum())
-                clean_rows.loc[start : start + len(block) - 1, "outlier_abs_gt10"] = mask.any(
-                    axis=1
-                )
-        record.update(
-            finite_count=finite_rows,
-            finite_value_count=finite_values,
-            total_value_count=count * len(columns),
-        )
-        record.update(
-            zip(
-                ("norm_p0", "norm_p50", "norm_p95", "norm_p99", "norm_p100"),
-                np.percentile(norms, [0, 50, 95, 99, 100]).tolist(),
-            )
-        )
-        if cp:
-            record.update(
-                fraction_abs_gt10=extreme / (count * len(columns)), outlier_count=outliers
-            )
-        if finite_rows != count:
-            raise ValueError("Nonfinite values in saved float32 profiles")
-
-    # Save the cleaned rows and features for downstream analysis.
+    _source_stats(clean_matrix, clean_rows, source_qc, count, batch_size, cp)
     kept_names = [names[j] for j in columns]
     clean_rows.to_parquet(folder / "profiles.parquet", index=False)
     (folder / "features.json").write_text(json.dumps(kept_names, indent=2))
