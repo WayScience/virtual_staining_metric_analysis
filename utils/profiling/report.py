@@ -1,4 +1,4 @@
-"""Fit one PCA and UMAP per backend across every selected nucleus and source."""
+"""Reprocess dense shards into audited channel-specific profiles and PCA/UMAPs."""
 
 import json
 from pathlib import Path
@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from . import recipe
+from .processing import process_profiles
 from .progress import stage
 
 
@@ -76,39 +77,18 @@ def load_profiles(root, tmp):
     return backend, rows, matrix, len(plan)
 
 
-def prepare_cp(matrix, n_ref, rows):
-    """Reference-only filtering and scaling. Keep all sampled pairs and flag missingness."""
-    missing = np.zeros(len(matrix), dtype=int)
-    used = 0
-    # Work in column blocks so the full matrix need not fit in RAM.
-    for start in range(0, matrix.shape[1], 64):
-        block = matrix[:, start : start + 64]
-        ref = block[:n_ref].astype(float)
-        keep = np.isnan(ref).mean(axis=0) <= recipe.MAX_FEATURE_MISSING
-        if not keep.any():
-            continue
-        ref = ref[:, keep]
-        median = np.nanmedian(ref, axis=0)
-        ref = np.where(np.isnan(ref), median, ref)
-        mean, std = ref.mean(axis=0), ref.std(axis=0)
-        valid = std > 0
-        count = int(valid.sum())
-        if not count:
-            continue
-        indices = np.flatnonzero(keep)[valid]
-        for first in range(0, len(matrix), 32768):
-            batch = slice(first, first + 32768)
-            values = block[batch, indices]
-            mask = np.isnan(values)
-            missing[batch] += mask.sum(axis=1)
-            filled = np.where(mask, median[valid], values)
-            matrix[batch, used : used + count] = (filled - mean[valid]) / std[valid]
-        used += count
-    if not used:
-        raise ValueError("No reference-variable CP features remain")
-    rows["imputed_fraction"] = missing / used
-    rows["high_missingness"] = rows.imputed_fraction > 0.30
-    return matrix[:, :used]
+def profile_groups(names, backend):
+    """CP single-channel compartments only; MorphEm joint plus separate channels."""
+    groups = {"joint": list(range(len(names)))} if backend == "morphem" else {}
+    for i, name in enumerate(names):
+        parts = name.split("/")
+        if backend == "cp" and len(parts) != 4:
+            continue  # Exclude geometry and channel-pair measurements.
+        key = "/".join(parts[:2]) if backend == "cp" else parts[0]
+        if any(part in ("", ".", "..") for part in key.split("/")):
+            raise ValueError(f"Invalid feature group: {key}")
+        groups.setdefault(key, []).append(i)
+    return groups
 
 
 def embed(matrix, seed, backend):
@@ -184,7 +164,7 @@ def plot(rows, backend, folder):
         fig.savefig(folder / f"umap_{key}.png", dpi=160)
 
 
-def report_profiles(root, output=None, seed=recipe.SEED):
+def report_profiles(root, output=None, seed=recipe.SEED, *, groups=None, no_embed=False):
     root = Path(root)
     if not (root / "run.json").exists():
         children = [
@@ -193,25 +173,99 @@ def report_profiles(root, output=None, seed=recipe.SEED):
         if not children:
             raise ValueError(f"No completed profiles under {root}")
         for child in children:
-            report_profiles(child, Path(output) / child.name if output else None, seed)
+            report_profiles(
+                child,
+                Path(output) / child.name if output else None,
+                seed,
+                groups=groups,
+                no_embed=no_embed,
+            )
         return
-    folder = Path(output) if output else root / "report" / "joint"
+    # Never overwrite the previous joint report or the immutable extraction artifacts.
+    folder = (Path(output) if output else root / "report" / "processed").resolve()
+    if (
+        folder == root.resolve()
+        or folder in root.resolve().parents
+        or folder.is_relative_to((root / "shards").resolve())
+    ):
+        raise ValueError("Keep derived outputs separate from extraction artifacts")
     folder.mkdir(parents=True, exist_ok=True)
+    (folder / "_SUCCESS").unlink(missing_ok=True)
     with TemporaryDirectory(dir=folder) as tmp:
         backend, rows, matrix, n_ref = load_profiles(root, Path(tmp) / "features.dat")
-        if backend == "cp":
-            with stage(backend, "Filtering and scaling CP features using reference nuclei"):
-                matrix = prepare_cp(matrix, n_ref, rows)
-        rows[["UMAP1", "UMAP2"]] = embed(matrix, seed, backend)
-    with stage(backend, f"Writing joint coordinates and plots to {folder}"):
-        rows.to_parquet(folder / "coordinates.parquet", index=False)
-        settings = {
-            "seed": seed,
-            "profiles": len(rows),
-            "features": matrix.shape[1],
-            "pca_variance": recipe.PCA_VARIANCE,
-            "min_dist": recipe.UMAP_MIN_DIST,
-            "n_neighbors": min(recipe.UMAP_NEIGHBORS, len(rows) - 1),
-        }
-        (folder / "settings.json").write_text(json.dumps(settings, indent=2))
-        plot(rows, backend, folder)
+        names = [
+            name
+            for name in json.loads((root / "features.json").read_text())
+            if name.count("/") != 2
+        ]
+        available = profile_groups(names, backend)
+        if groups is not None and (not groups or set(groups) - available.keys()):
+            raise ValueError(f"Select groups from {list(available)}")
+        selected = available if groups is None else {key: available[key] for key in groups}
+        summaries = {}
+        for key, indices in selected.items():
+            dest = folder / key
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "_SUCCESS").unlink(missing_ok=True)
+            # Stage a complete group before publishing; interrupted work has no success marker.
+            with TemporaryDirectory(dir=dest) as work:
+                work = Path(work)
+                block = np.memmap(
+                    Path(tmp) / "group.dat",
+                    mode="w+",
+                    dtype="float32",
+                    shape=(len(rows), len(indices)),
+                )
+                for start in range(0, len(rows), 8192):
+                    block[start : start + 8192] = matrix[start : start + 8192, indices]
+                with stage(f"{backend}/{key}", "Filtering, paired exclusions and numerical QC"):
+                    result = process_profiles(
+                        block, rows, n_ref, [names[i] for i in indices], backend, work
+                    )
+                del block
+                summary = json.loads((work / "qc.json").read_text())
+                summary["embedding"] = "not_requested" if no_embed else "skipped"
+                if result is not None:
+                    clean_rows, clean_matrix, _, _ = result
+                    if not no_embed and len(clean_rows) >= 4:
+                        clean_rows[["UMAP1", "UMAP2"]] = embed(
+                            clean_matrix, seed, f"{backend}/{key}"
+                        )
+                        clean_rows.to_parquet(work / "coordinates.parquet", index=False)
+                        plot(clean_rows, f"{backend}/{key}", work)
+                        summary["embedding"] = "ok"
+                    del clean_matrix, result
+                settings = {
+                    "group": key,
+                    "seed": seed,
+                    "run": str(root.resolve()),
+                    "run_spec": json.loads((root / "run.json").read_text()),
+                    "pca_variance": recipe.PCA_VARIANCE,
+                    "min_dist": recipe.UMAP_MIN_DIST,
+                    "n_neighbors": min(recipe.UMAP_NEIGHBORS, max(0, summary["retained_rows"] - 1)),
+                    **summary,
+                }
+                (work / "settings.json").write_text(json.dumps(settings, indent=2))
+                # Remove only this report's managed files, including stale plots on skipped fits.
+                managed = [
+                    "profiles.npy",
+                    "profiles.parquet",
+                    "features.json",
+                    "coordinates.parquet",
+                    "feature_qc.parquet",
+                    "object_qc.parquet",
+                    "source_qc.parquet",
+                    "qc.json",
+                    "settings.json",
+                    "umap_source.png",
+                    "umap_cell_line.png",
+                    "umap_seeding_density.png",
+                ]
+                for name in managed:
+                    (dest / name).unlink(missing_ok=True)
+                for path in work.iterdir():
+                    path.replace(dest / path.name)
+                (dest / "_SUCCESS").write_text("complete\n")
+                summaries[key] = summary
+        (folder / "summary.json").write_text(json.dumps(summaries, indent=2))
+        (folder / "_SUCCESS").write_text("complete\n")

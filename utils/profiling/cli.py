@@ -27,9 +27,17 @@ def main(argv=None):
     run.add_argument("--local-files-only", action="store_true")
     run.add_argument("--dry-run", action="store_true")
     run.add_argument("--no-report", action="store_true")
-    report = commands.add_parser("report", help="Fit one UMAP per completed backend")
+    report = commands.add_parser(
+        "report", help="Clean saved profiles and fit channel-specific UMAPs"
+    )
     report.add_argument("--run", required=True, type=Path)
     report.add_argument("--output", type=Path)
+    report.add_argument(
+        "--groups", nargs="+", help="Selected groups, e.g. nuclei/IllumDNA or IllumDNA"
+    )
+    report.add_argument(
+        "--no-embed", action="store_true", help="Save cleaned profiles/QC without PCA/UMAP"
+    )
     for command in (run, report):
         command.add_argument("--seed", type=int, default=recipe.SEED)
     args = parser.parse_args(argv)
@@ -38,7 +46,9 @@ def main(argv=None):
     from .report import report_profiles
 
     if args.command == "report":
-        report_profiles(args.run, args.output, args.seed)
+        report_profiles(
+            args.run, args.output, args.seed, groups=args.groups, no_embed=args.no_embed
+        )
         return
     if (args.workers is not None and args.workers < 1) or args.threads_per_worker < 1:
         parser.error("Worker and thread counts must be positive")
