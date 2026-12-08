@@ -20,11 +20,6 @@ CP_FAMILIES = (
     "granularity",
     "radial_distribution",
     "radial_zernikes",
-    "costes",
-    "pearson",
-    "manders_fold",
-    "rwc",
-    "overlap",
 )
 TEXTURE_SCALES = (3,)
 GRAY_LEVELS = 256
@@ -32,6 +27,9 @@ CHANNEL_PAIRS = True
 
 MORPHEM_MODEL = "CaicedoLab/MorphEm"
 MAX_FEATURE_MISSING = 0.20
+MAX_OBJECT_MISSING = 0.30
+MAX_CORRELATION = 0.95
+MIN_RELATIVE_STD = 1e-8
 PCA_VARIANCE = 0.95
 UMAP_NEIGHBORS = 30
 UMAP_MIN_DIST = 0.15
