@@ -1,4 +1,6 @@
-"""Parent-process progress for long, sometimes blocking profiling stages."""
+"""Parent-process progress for long, sometimes blocking profiling stages.
+Helps with having some console outputs during execution of long, time-consuming operations.
+"""
 
 from contextlib import contextmanager
 from threading import Event, Lock, Thread

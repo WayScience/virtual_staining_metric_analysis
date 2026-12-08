@@ -1,245 +1,217 @@
-"""Build diagnostic PCA/UMAP previews of paired profiles from a completed run."""
+"""Fit one PCA and UMAP per backend across every selected nucleus and source."""
 
 import json
-from importlib.metadata import version
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
-
-from utils.fov_ingestion.writer import digest
+import pandas as pd
 
 from . import recipe
-from .preprocessing import clean_cp, fit_pca95
 from .progress import stage
-from .report_data import IDENTITY, STRATA, file_hash, inside, load_run, preview_matrices
-from .sampling import select_preview
-from .writer import atomic_json, locked_output
 
 
-def _plot(rows, sources, folder, space):
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
+def dense_shards(root, spec, plan):
+    from utils.fov_ingestion.writer import digest
 
-    facet_keys = ["cell_line", "seeding_density"]
-    facets = rows[facet_keys].drop_duplicates().sort_values(facet_keys)
-    # Page facets to keep both image dimensions and live figure memory bounded.
-    for page, start in enumerate(range(0, len(facets), 12), 1):
-        subset = facets.iloc[start : start + 12]
-        fig = Figure(figsize=(12, 3.4 * ((len(subset) + 2) // 3)), layout="constrained")
-        FigureCanvasAgg(fig)
-        axes = fig.subplots((len(subset) + 2) // 3, 3, squeeze=False).ravel()
-        for ax, (line, density) in zip(axes, subset.itertuples(index=False, name=None)):
-            panel = rows.loc[rows.cell_line.eq(line) & rows.seeding_density.eq(density)]
-            for i, source in enumerate(sources):
-                group = panel.loc[panel.source_id.eq(source["source_id"])]
-                ax.scatter(
-                    group.UMAP1,
-                    group.UMAP2,
-                    s=8,
-                    alpha=0.65,
-                    color=f"C{i % 10}",
-                    marker=["o", "^", "s", "D"][i // 10 % 4],
-                    label=source["label"],
-                )
-            ax.set(title=f"{line} · density {density}", xlabel="UMAP 1", ylabel="UMAP 2")
-            ax.set_xlim(rows.UMAP1.min() - 1, rows.UMAP1.max() + 1)
-            ax.set_ylim(rows.UMAP2.min() - 1, rows.UMAP2.max() + 1)
-        for ax in axes[len(subset) :]:
-            ax.set_visible(False)
-        handles, labels = axes[0].get_legend_handles_labels()
-        fig.legend(
-            handles, labels, loc="outside lower center", ncol=min(4, len(sources)), fontsize=7
-        )
-        fig.suptitle(f"{space}: joint reference + source diagnostic preview")
-        fig.savefig(folder / f"preview_{page}.png", dpi=140)
-        fig.clear()
+    groups = plan.groupby("fov_id", sort=False)
+    names = json.loads((root / "features.json").read_text())
+    schema_id = digest(names)
+    # Geometry uses compartment/family/measurement, without a channel.
+    keep = [j for j, name in enumerate(names) if name.count("/") != 2]
+    columns = [names[j] for j in keep]
+    for i, source in enumerate(spec["cohort"]["sources"]):
+        for fid, anchors in groups:
+            path = root / "shards" / f"{fid}.{i}.parquet"
+            frame = pd.read_parquet(path, engine="pyarrow")
+            if frame.object_id.tolist() != anchors.object_id.tolist():
+                raise ValueError(f"Object order differs from the sampling plan in {path}")
+            if frame.attrs != {"schema_id": schema_id, "fov_id": fid, "source": source}:
+                raise ValueError(f"Wrong source, field or schema in {path}")
+            yield columns, np.stack(frame.features)[:, keep]
 
 
-def _embed(values, rows, sources, folder, space, seed):
-    rows.to_parquet(folder / "profiles.parquet", index=False)
-    reason = None
-    if rows.reference_row.nunique() < 2 or len(values) < 4:
-        reason = "too few objects/profiles (need >=2 objects and >=4 profiles)"
-    elif not values.shape[1]:
-        reason = "no usable features"
-    elif not np.isfinite(values).all():
-        raise ValueError("Nonfinite prepared features")
-    elif not np.any(np.var(values, axis=0) > 0):
-        reason = "zero total variance"
-    if reason:
-        return {"status": "skipped", "reason": reason, "n_profiles": len(rows)}
-    with stage(
-        f"report:{space}",
-        f"Fitting PCA | {values.shape[0]:,} profiles × {values.shape[1]:,} features",
+def load_profiles(root, tmp):
+    from utils.fov_ingestion.writer import digest
+
+    spec = json.loads((root / "run.json").read_text())
+    if spec.get("format") != "dense-v1":
+        raise ValueError(f"{root}: Unsupported profile format; start a new dense-v1 run")
+    if (root / "_SUCCESS").read_text().strip() != digest(spec):
+        raise ValueError(f"{root}: mismatched completion marker")
+    backend = spec["backend"]
+    cohort = spec["cohort"]
+    plan = pd.read_parquet(root.parent / "sampling_plan.parquet")
+    if digest(plan.to_json()) != cohort["plan_digest"]:
+        raise ValueError("Sampling plan changed since extraction")
+    sources, labels = cohort["sources"], cohort["labels"]
+    if plan.empty or plan.duplicated(["fov_id", "object_id"]).any():
+        raise ValueError("Expected a nonempty plan with unique nuclei")
+    n = len(plan) * len(sources)
+    total = plan.fov_id.nunique() * len(sources)
+    offset = 0
+    with stage(backend, f"Assembling {n:,} profiles across all strata") as update:
+        for i, (names, block) in enumerate(dense_shards(root, spec, plan), 1):
+            if i == 1:
+                columns = names
+                if not columns:
+                    raise ValueError("No intensity-dependent features")
+                matrix = np.memmap(tmp, mode="w+", dtype="float32", shape=(n, len(names)))
+            if names != columns or block.shape[1] != len(columns):
+                raise ValueError("Feature schema differs between shards")
+            matrix[offset : offset + len(block)] = block
+            offset += len(block)
+            update(f"{i:,}/{total:,} shards | {offset:,} profiles")
+    if offset != n:
+        raise ValueError("Incomplete profile matrix")
+    fields = ["fov_id", "object_id", "matched_cell_id", "cell_line", "seeding_density"]
+    meta = plan[fields + [c for c in plan if c.startswith("Metadata_")]]
+    rows = pd.concat(
+        [
+            meta.assign(source_id=sid, source=label, is_reference=i == 0)
+            for i, (sid, label) in enumerate(zip(sources, labels))
+        ],
+        ignore_index=True,
+    )
+    return backend, rows, matrix, len(plan)
+
+
+def prepare_cp(matrix, n_ref, rows):
+    """Reference-only filtering and scaling. Keep all sampled pairs and flag missingness."""
+    missing = np.zeros(len(matrix), dtype=int)
+    used = 0
+    # Work in column blocks so the full matrix need not fit in RAM.
+    for start in range(0, matrix.shape[1], 64):
+        block = matrix[:, start : start + 64]
+        ref = block[:n_ref].astype(float)
+        keep = np.isnan(ref).mean(axis=0) <= recipe.MAX_FEATURE_MISSING
+        if not keep.any():
+            continue
+        ref = ref[:, keep]
+        median = np.nanmedian(ref, axis=0)
+        ref = np.where(np.isnan(ref), median, ref)
+        mean, std = ref.mean(axis=0), ref.std(axis=0)
+        valid = std > 0
+        count = int(valid.sum())
+        if not count:
+            continue
+        indices = np.flatnonzero(keep)[valid]
+        for first in range(0, len(matrix), 32768):
+            batch = slice(first, first + 32768)
+            values = block[batch, indices]
+            mask = np.isnan(values)
+            missing[batch] += mask.sum(axis=1)
+            filled = np.where(mask, median[valid], values)
+            matrix[batch, used : used + count] = (filled - mean[valid]) / std[valid]
+        used += count
+    if not used:
+        raise ValueError("No reference-variable CP features remain")
+    rows["imputed_fraction"] = missing / used
+    rows["high_missingness"] = rows.imputed_fraction > 0.30
+    return matrix[:, :used]
+
+
+def embed(matrix, seed, backend):
+    from sklearn.decomposition import PCA
+    from threadpoolctl import threadpool_limits
+
+    n, d = matrix.shape
+    with (
+        stage(backend, f"Fitting joint PCA | {n:,} profiles × {d:,} features"),
+        threadpool_limits(4),
     ):
-        scores, model = fit_pca95(values)
-    np.savez(folder / "pca_model.npz", **model)
-    np.save(folder / "pca_scores.npy", scores)
-
-    settings = {
-        "n_neighbors": min(recipe.UMAP_NEIGHBORS, len(scores) - 1),
-        "min_dist": recipe.UMAP_MIN_DIST,
-        "n_components": 2,
-        "random_state": seed,
-        "transform_seed": seed,
-        "n_jobs": 1,
-        "init": "random",
-        "metric": "euclidean",
-    }
-    with stage(
-        f"report:{space}",
-        f"Fitting seeded UMAP | {len(scores):,} profiles × {scores.shape[1]:,} PCs",
-    ):
+        finite = all(np.isfinite(matrix[i : i + 8192]).all() for i in range(0, n, 8192))
+        if n < 4 or not finite or not np.any(np.ptp(matrix, axis=0)):
+            raise ValueError("UMAP needs at least four finite, nonconstant profiles")
+        pca = PCA(n_components=recipe.PCA_VARIANCE, svd_solver="auto").fit(matrix)
+        scores = np.empty((n, pca.n_components_), dtype=np.float32)
+        for start in range(0, n, 8192):
+            batch = slice(start, start + 8192)
+            scores[batch] = pca.transform(matrix[batch])
+    with stage(backend, f"Fitting seeded UMAP | {n:,} profiles × {scores.shape[1]:,} PCs"):
         from umap import UMAP
 
-        coordinates = UMAP(**settings).fit_transform(scores)
-    if not np.isfinite(coordinates).all():
-        raise ValueError("UMAP produced nonfinite coordinates")
-    result = rows.copy()
-    result[["UMAP1", "UMAP2"]] = coordinates
-    result.to_parquet(folder / "coordinates.parquet", index=False)
-    atomic_json(folder / "umap_parameters.json", settings)
-    with stage(f"report:{space}", "Rendering preview figures"):
-        _plot(result, sources, folder, space)
-    return {
-        "status": "complete",
-        "n_profiles": len(rows),
-        "n_objects": rows.reference_row.nunique(),
-        "n_features": values.shape[1],
-        "n_pca_components": scores.shape[1],
-    }
+        model = UMAP(
+            n_neighbors=min(recipe.UMAP_NEIGHBORS, n - 1),
+            min_dist=recipe.UMAP_MIN_DIST,
+            random_state=seed,
+            init="random",
+            n_jobs=1,
+        )
+        xy = model.fit_transform(scores)
+        if not np.isfinite(xy).all():
+            raise ValueError("Nonfinite UMAP coordinates")
+        return xy
 
 
-def _render_spaces(run, selected, output, seed):
-    rows, arrays, features = preview_matrices(run, selected)
-    spaces = {}
-    for comp, matrix in arrays.items():
-        space = f"cp_{comp}" if run.catalog is not None else "morphem_joint"
-        folder = output / space
-        folder.mkdir(exist_ok=True)
-        frame = rows[comp]
-        before = frame.reference_row.nunique()
-        reason = None
-        features.to_csv(folder / "features.csv", index=False)
-        if run.catalog is not None:
-            with stage(
-                f"report:{space}", f"Applying paired CP quality control | {len(frame):,} profiles"
-            ):
-                frame, matrix, decisions, qc, model, reason = clean_cp(
-                    matrix, frame, features, run.sources[0]["source_id"]
-                )
-            decisions.to_csv(folder / "feature_decisions.csv", index=False)
-            qc.to_parquet(folder / "pair_qc.parquet", index=False)
-            np.savez(folder / "preprocessing_model.npz", **model)
-        if reason:
-            frame.to_parquet(folder / "profiles.parquet", index=False)
-            result = {"status": "skipped", "reason": reason, "n_profiles": len(frame)}
-        else:
-            result = _embed(matrix, frame, run.sources, folder, space, seed)
-        if result["status"] == "skipped":
-            print(f"[report:{space}] Skipped | {result['reason']}", flush=True)
-        spaces[space] = {
-            **result,
-            "n_objects_before_qc": before,
-            "n_objects_retained": frame.reference_row.nunique(),
-        }
-    return spaces
+def plot(rows, backend, folder):
+    from matplotlib import colormaps
+    from matplotlib.figure import Figure
+
+    # Randomize draw order so the last source cannot obscure all earlier sources.
+    rows = rows.sample(frac=1, random_state=0)
+    for key, title in [
+        ("source", "Source"),
+        ("cell_line", "Cell line"),
+        ("seeding_density", "Seeding density"),
+    ]:
+        fig = Figure(figsize=(10, 7), layout="constrained")
+        ax = fig.subplots()
+        codes, labels = pd.factorize(rows[key], sort=True, use_na_sentinel=False)
+        palette = "tab10" if len(labels) <= 10 else "tab20" if len(labels) <= 20 else "turbo"
+        colors = colormaps[palette].resampled(len(labels))
+        ax.scatter(
+            rows.UMAP1,
+            rows.UMAP2,
+            s=3 if len(rows) > 50000 else 6,
+            alpha=0.5,
+            linewidths=0,
+            c=colors(codes),
+        )
+        for i, label in enumerate(labels):
+            ax.scatter([], [], s=5, color=colors(i), label=str(label))
+        ax.set(title=f"{backend} · {len(rows):,} profiles", xlabel="UMAP 1", ylabel="UMAP 2")
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.legend(
+            title=title,
+            loc="center left",
+            bbox_to_anchor=(1, 0.5),
+            frameon=False,
+            markerscale=3,
+            ncols=(len(labels) + 21) // 22,
+            fontsize=8,
+        )
+        fig.savefig(folder / f"umap_{key}.png", dpi=160)
 
 
-def _cached_summary(output, request):
-    marker = output / "_SUCCESS"
-    if not marker.exists():
-        return None
-    summary = json.loads((output / "summary.json").read_text())
-    if marker.read_text().strip() != digest(summary) or summary["request_hash"] != digest(request):
-        raise ValueError("Report completion marker differs from its configuration")
-    for name, expected in summary["output_hashes"].items():
-        if file_hash(inside(output, name)) != expected:
-            raise ValueError(f"Report artifact changed: {name}")
-    return summary
-
-
-def report(run, output=None, *, preview_limit=recipe.PREVIEW_LIMIT, seed=recipe.SEED):
-    """Sample matched objects, fit one map per feature space, and save its inputs."""
-    root = Path(run).resolve()
-    output = (root / "report" if output is None else Path(output)).resolve()
-    if root.is_relative_to(output) or any(
-        output.is_relative_to(root / name) for name in ("shards", "anchors", "warnings")
-    ):
-        raise ValueError("Report output must be separate from extraction artifacts")
-    data = load_run(root)
-    for collection in data.collections:
-        if output.is_relative_to(collection.root) or collection.root.is_relative_to(output):
-            raise ValueError("Report output must be separate from image collections")
-    eligible = (
-        data.anchors.loc[data.anchors.eligible]
-        .drop(columns=data.metadata.columns, errors="ignore")
-        .merge(data.metadata.reset_index(), on="fov_id", validate="many_to_one")
-    )
-    with stage(f"report:{root.name}", f"Selecting up to {preview_limit:,} preview nuclei"):
-        selected = select_preview(eligible, preview_limit, seed)
-    request = {
-        "version": "profile-preview-v1",
-        "run": str(root),
-        "input_hashes": data.hashes,
-        "preview_limit": preview_limit,
-        "seed": seed,
-        "sources": data.sources,
-        "selection_hash": digest(selected[IDENTITY].to_json()),
-        "preprocessing": {
-            "reference_feature_missing": recipe.MAX_FEATURE_MISSING,
-            "pair_missing": recipe.MAX_OBJECT_MISSING,
+def report_profiles(root, output=None, seed=recipe.SEED):
+    root = Path(root)
+    if not (root / "run.json").exists():
+        children = [
+            root / name for name in ("cp", "morphem") if (root / name / "_SUCCESS").exists()
+        ]
+        if not children:
+            raise ValueError(f"No completed profiles under {root}")
+        for child in children:
+            report_profiles(child, Path(output) / child.name if output else None, seed)
+        return
+    folder = Path(output) if output else root / "report" / "joint"
+    folder.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=folder) as tmp:
+        backend, rows, matrix, n_ref = load_profiles(root, Path(tmp) / "features.dat")
+        if backend == "cp":
+            with stage(backend, "Filtering and scaling CP features using reference nuclei"):
+                matrix = prepare_cp(matrix, n_ref, rows)
+        rows[["UMAP1", "UMAP2"]] = embed(matrix, seed, backend)
+    with stage(backend, f"Writing joint coordinates and plots to {folder}"):
+        rows.to_parquet(folder / "coordinates.parquet", index=False)
+        settings = {
+            "seed": seed,
+            "profiles": len(rows),
+            "features": matrix.shape[1],
             "pca_variance": recipe.PCA_VARIANCE,
-            "geometry": "excluded",
-        },
-        "packages": {
-            p: version(p) for p in ("numpy", "pandas", "scikit-learn", "umap-learn", "matplotlib")
-        },
-    }
-    # Include customized UMAP settings when they differ from the original report format.
-    if (recipe.UMAP_NEIGHBORS, recipe.UMAP_MIN_DIST) != (30, 0.15):
-        request["umap"] = [recipe.UMAP_NEIGHBORS, recipe.UMAP_MIN_DIST]
-    with locked_output(output, "report.json", request, ".report.lock"):
-        cached = None
-        if (output / "_SUCCESS").is_file():
-            with stage(f"report:{root.name}", "Checking completed preview for reuse"):
-                cached = _cached_summary(output, request)
-                data.check_inputs()
-        if cached is not None:
-            print(f"[report:{root.name}] Reused completed preview | {output}", flush=True)
-            return cached
-        selected.to_parquet(output / "selected_anchors.parquet", index=False)
-        coverage = (
-            eligible.groupby(STRATA, observed=True).size().rename("available_anchors").to_frame()
-        )
-        coverage = coverage.join(
-            selected.groupby(STRATA, observed=True).size().rename("selected_anchors")
-        )
-        coverage.fillna(0).to_csv(output / "selection_coverage.csv")
-        spaces = _render_spaces(data, selected, output, seed)
-        with stage(f"report:{root.name}", "Verifying inputs and finalizing report artifacts"):
-            data.check_inputs()
-            artifacts = {
-                str(p.relative_to(output)): file_hash(p)
-                for p in sorted(output.rglob("*"))
-                if p.is_file()
-                and p.name not in {".report.lock", "summary.json", "_SUCCESS", "_SUCCESS.tmp"}
-            }
-            summary = {
-                "request_hash": digest(request),
-                "input_hashes": data.hashes,
-                "selection_hash": request["selection_hash"],
-                "n_selected_nuclei": len(selected),
-                "spaces": spaces,
-                "output_hashes": artifacts,
-                "caveat": "Coordinates are specific to each backend and compartment.",
-            }
-            atomic_json(output / "summary.json", summary)
-            marker = output / "_SUCCESS.tmp"
-            marker.write_text(digest(summary))
-            marker.replace(output / "_SUCCESS")
-    print(f"[report:{root.name}] Report complete | {output}", flush=True)
-    return summary
-
-
-render_report = report
+            "min_dist": recipe.UMAP_MIN_DIST,
+            "n_neighbors": min(recipe.UMAP_NEIGHBORS, len(rows) - 1),
+        }
+        (folder / "settings.json").write_text(json.dumps(settings, indent=2))
+        plot(rows, backend, folder)

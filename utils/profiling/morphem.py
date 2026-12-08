@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 from pathlib import Path
 
-from .api import FeatureBatch
-from .crops import crop_batch
+import numpy as np
+import pandas as pd
+
 from .recipe import MORPHEM_MODEL
 
 
@@ -50,35 +50,6 @@ class MorphEmProfiler:
         self.local_files_only = local_files_only
         self._model = None
 
-    def describe(self):
-        return {
-            "name": "morphem",
-            "version": "nucleus-patch-morphem-v1",
-            "input_scope": "patch",
-            "requires_masks": False,
-            "allow_nan": False,
-            "feature_names": [f"cls_{i:03d}" for i in range(384)],
-            "model_id": MORPHEM_MODEL,
-            "revision": self.revision,
-            "output": "forward_features.x_norm_clstoken",
-            "preprocessing": {
-                "scale": "raw / 65535 * 255, no quantization or clipping",
-                "normalization": "per-patch instance_norm",
-                "eps": 1e-7,
-                "resize": [224, 224],
-                "interpolation": "bilinear",
-                "align_corners": False,
-                "antialias": True,
-                "saturation_noise": False,
-                "mask_pixels": False,
-            },
-            "precision": "float32, no autocast",
-            "device": self.device,
-            "software": {
-                p: importlib.metadata.version(p) for p in ("torch", "transformers", "numpy")
-            },
-        }
-
     def _load(self):
         if self._model is None:
             import torch
@@ -106,23 +77,23 @@ class MorphEmProfiler:
                 raise ValueError("Unexpected MorphEm embedding dimension")
         return self._model
 
-    def profile_fov(self, context, batch_size):
+    def measure(self, images, anchors):
+        """Return a dense channel block per nucleus in sampling-plan order."""
         import torch
 
-        eligible = context.anchors.loc[context.anchors.eligible.eq(True)]
-        if eligible.empty:
-            return
+        from .recipe import BATCH_SIZE
+
         model = self._load()
-        for channel, image in context.images.items():
-            for start in range(0, len(eligible), batch_size):
-                anchors = eligible.iloc[start : start + batch_size]
-                patches = crop_batch(image, anchors)
+        for channel, image in images.items():
+            batches = []
+            for start in range(0, len(anchors), BATCH_SIZE):
+                rows = anchors.iloc[start : start + BATCH_SIZE]
+                patches = np.stack([image[r.y0 : r.y1, r.x0 : r.x1] for r in rows.itertuples()])
                 with torch.inference_mode():
                     inputs = preprocess(patches, device=self.device)
                     features = model.forward_features(inputs)["x_norm_clstoken"]
-                    values = features.float().cpu().numpy()
-                observations = anchors[["object_id", "compartment", "crop_id"]].reset_index(
-                    drop=True
-                )
-                observations["channels"] = [[channel] for _ in range(len(observations))]
-                yield FeatureBatch(observations, values)
+                    batches.append(features.float().cpu().numpy())
+            values = np.concatenate(batches)
+            if values.shape != (len(anchors), 384) or not np.isfinite(values).all():
+                raise ValueError(f"Invalid MorphEm embeddings for {channel}")
+            yield pd.DataFrame(values, columns=[f"{channel}/cls_{i:03}" for i in range(384)])

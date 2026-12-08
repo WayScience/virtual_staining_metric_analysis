@@ -1,467 +1,227 @@
 """
-Sends each FOV through a backend, writes or resumes each source shard, and finalizes the manifest.
+Orchestrator that sends one FOV through a backend (cp_measure/morpheme e.g.),
+    writes or resumes each source shard, and finalizes the manifest.
+Handles parallel execution of FOV processing across multiple sources and threads.
 """
 
-from __future__ import annotations
-
+import fcntl
 import json
-import os
-import shutil
-import time
-import uuid
-from pathlib import Path
+import multiprocessing as mp
+import warnings
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from functools import lru_cache
+from importlib.metadata import version
+from os import getpid
 
+import numpy as np
 import pandas as pd
-import pyarrow.parquet as pq
+from threadpoolctl import threadpool_limits
 
 from utils.fov_ingestion.writer import digest
 
-from . import recipe
-from .api import FOVContext
-from .cp_measure import logged_cp_batches
-from .crops import CropPolicy, make_anchors
+from . import cp_measure, recipe
 from .progress import stage
-from .sampling import prepare_plan, sampling_summary, select_fovs
-from .sources import common_channels, open_collection, source_descriptions
-from .writer import atomic_json, feature_schema, feature_table, merge_parquet, run_lock
+from .sampling import masks_for, sample
 
 
-def profile_collections(
-    reference,
-    variants,
-    output,
-    profiler,
-    *,
-    channels=None,
-    fov_ids=None,
-    crop_policy=None,
-    batch_size=recipe.BATCH_SIZE,
-    dry_run=False,
-    sampling_policy=None,
-    sampling_plan=None,
-    workers=1,
-    threads_per_worker=1,
-    source_labels=None,
-):
-    """Extract one backend. An omitted sampling policy uses every eligible nucleus."""
-    sources = [open_collection(reference), *map(open_collection, variants)]
-    output = Path(output).resolve()
-    ids = select_fovs(sources, fov_ids)
-    channels = common_channels(sources) if channels is None else list(channels)
-    crop_policy = crop_policy or CropPolicy()
-    source_specs = source_descriptions(sources, output, ids, channels, source_labels)
-    if sampling_policy is not None and sampling_plan is not None:
-        raise ValueError("Choose either a sampling policy or a saved plan")
-    plan = selection = None
-    if sampling_policy is not None or sampling_plan is not None:
-        plan, selection = prepare_plan(sources[0], ids, crop_policy, sampling_policy, sampling_plan)
-    spec = run_spec(
-        source_specs,
-        ids,
-        channels,
-        crop_policy,
-        profiler,
-        batch_size,
-        workers,
-        threads_per_worker,
-        plan,
-        selection,
-    )
-    if dry_run:
-        return spec
-    return extract(sources, output, profiler, crop_policy, spec, plan, workers, threads_per_worker)
+def validate(sources, ids, channels):
+    ref = sources[0]
+    if not ids or not channels or len(set(channels)) != len(channels):
+        raise ValueError("Need common FOVs and distinct channels")
+    if ref.spec.get("kind") == "degradation" or len({s.fingerprint for s in sources}) != len(
+        sources
+    ):
+        raise ValueError("Expected an original reference and distinct source collections")
+    keys = pd.MultiIndex.from_product([ids, channels], names=["fov_id", "channel"])
+    geometry = ["mask_set_id", "height", "width"]
+    expected = ref.fovs.set_index("fov_id").loc[ids, geometry]
+    for source in sources:
+        spec = source.spec
+        if source is not ref:
+            policy = spec.get("transform", {}).get("mask_policy", spec.get("mask_policy"))
+            if spec.get("reference_fingerprint") != ref.fingerprint or policy != "fixed_reference":
+                raise ValueError(f"{source.root}: expected fixed masks from this reference")
+        if not source.fovs.set_index("fov_id").loc[ids, geometry].equals(expected):
+            raise ValueError("Mismatched mask identities or field dimensions")
+        images = source.images.loc[source.images.role.eq("intensity")]
+        registry = images.set_index(["fov_id", "channel"])
+        if not registry.index.is_unique:
+            raise ValueError("Duplicate FOV/channel in image registry")
+        rows = registry.loc[keys]
+        if source is ref:
+            original = rows.image_id
+        if not rows.reference_image_id.equals(original):
+            raise ValueError("Inconsistent image pairing")
+        if not (rows.intensity_scale.eq("raw") & rows.normalization_divisor.eq(65535)).all():
+            raise ValueError("Expected raw intensities with divisor 65535")
 
 
-def run_spec(
-    source_specs,
-    ids,
-    channels,
-    crop_policy,
-    profiler,
-    batch_size,
-    workers,
-    threads_per_worker,
-    plan,
-    selection,
-    *,
-    plan_digest=None,
-):
-    """Record the measurement and cohort identities used to resume a run."""
-    if any(type(n) is not int or n < 1 for n in (workers, threads_per_worker, batch_size)):
-        raise ValueError("workers, threads_per_worker and batch_size must be positive integers")
-    description = json.loads(json.dumps(profiler.describe(), allow_nan=False))
-    if workers > 1 and description["name"] != "cp_measure":
-        raise ValueError("Only CP supports parallel FOV workers")
-    names = description["feature_names"]
-    scope = description["input_scope"]
-    if not names or len(set(names)) != len(names) or scope not in ("patch", "full_fov"):
-        raise ValueError("Invalid profiler feature names or input scope")
-    crop = crop_policy.descriptor()
-    feature_id = digest([description, crop if scope == "patch" else None])[:24]
-    spec = {
-        "version": "profile-v1",
-        "reference_fingerprint": source_specs[0]["fingerprint"],
-        "sources": source_specs,
-        "fov_ids": ids,
-        "channels": channels,
-        "crop_policy": crop,
-        "profiler": description,
-        "feature_set_id": "features_" + feature_id,
-        "batch_size": batch_size,
-    }
-    if plan is not None:
-        spec["sampling"] = {
-            "policy": selection,
-            "plan_digest": plan_digest or digest(plan.to_json()),
-            "n_candidates": len(plan),
-            "n_selected": int(plan.selected.sum()),
-        }
-    spec["profile_run_id"] = "profile_" + digest(spec)[:24]
-    return spec
+def save_json(path, value):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, indent=2))
+    tmp.replace(path)
 
 
-def extract(sources, output, profiler, crop_policy, spec, plan, workers, threads_per_worker):
-    reference = sources[0]
-    source_specs = spec["sources"]
-    ids = spec["fov_ids"]
-    description = spec["profiler"]
-    start_run = time.perf_counter()
-    with run_lock(output, spec):
-        with stage(output.name, "Preparing backend output and sampling tables"):
-            if plan is not None:
-                plan.to_parquet(output / "sampling_plan.parquet.tmp", index=False)
-                (output / "sampling_plan.parquet.tmp").replace(output / "sampling_plan.parquet")
-                sampling_summary(plan).to_parquet(output / "sampling_summary.parquet", index=False)
-            if description.get("feature_catalog"):
-                pd.DataFrame(description["feature_catalog"]).to_parquet(
-                    output / "feature_catalog.parquet", index=False
-                )
-            for folder in ("shards", "anchors", "warnings"):
-                (output / folder).mkdir(exist_ok=True)
-        label = "cp" if description["name"] == "cp_measure" else description["name"]
-        total = len(ids) * len(sources)
-        records = []
-        tasks = _tasks(ids, plan)
-        variants = {src["source_id"]: src["variant_id"] for src in source_specs}
-        with stage(
-            label, f"Profiling {len(ids):,} FOVs × {len(sources)} sources with {workers} worker(s)"
-        ) as update:
-            count = 0
-
-            remaining = {}
-
-            def on_progress(fid, record):
-                # A task keeps ownership of its masks across all source shards.
-                # Only the parent receives events and updates the displayed counters.
-                nonlocal count
-                if record is None:
-                    remaining[fid] = len(sources)
-                    update(f"{count:,}/{total:,} shards | {len(remaining)} active FOVs")
-                    return
-                remaining[fid] -= 1
-                if remaining[fid] == 0:
-                    del remaining[fid]
-                count += 1
-                status = "resumed" if record["resumed"] else "committed"
-                update(
-                    f"{count:,}/{total:,} shards | {record['fov_id']} {variants[record['source_id']]} "
-                    f"{status} | {record['n_rows']:,} rows | {len(remaining)} active FOVs",
-                    announce=True,
-                )
-
-            if workers > 1:
-                from .parallel import parallel_fovs
-
-                results = parallel_fovs(
-                    tasks,
-                    reference,
-                    sources,
-                    output,
-                    crop_policy,
-                    spec,
-                    workers,
-                    threads_per_worker,
-                    on_progress,
-                )
-            else:
-                results = _serial_fovs(
-                    tasks,
-                    sources,
-                    output,
-                    profiler,
-                    crop_policy,
-                    spec,
-                    threads_per_worker,
-                    on_progress,
-                )
-            try:
-                for completed in results:
-                    records.extend(completed)
-            finally:
-                results.close()
-        with stage(label, "Finalizing anchors, manifest and extraction marker"):
-            for source in sources:
-                if (source.root / "_SUCCESS").read_text().strip() != source.fingerprint:
-                    raise RuntimeError("Image collection changed before profiling completion")
-            if plan is None:
-                anchor_paths = [output / "anchors" / f"{fid}.parquet" for fid in ids]
-                merge_parquet(anchor_paths, output / "anchors.parquet")
-            elif (output / "anchors.parquet").is_file():
-                # Legacy reports identify this table by its Parquet bytes. Keep
-                # its existing row-group layout after confirming the logical rows.
-                pd.testing.assert_frame_equal(
-                    pd.read_parquet(output / "anchors.parquet"), plan, check_dtype=False
-                )
-            else:
-                # Every FOV used its validated slice of this sorted plan.
-                temporary = output / "anchors.parquet.tmp"
-                shutil.copyfile(output / "sampling_plan.parquet", temporary)
-                temporary.replace(output / "anchors.parquet")
-            rank = {
-                (fid, src["source_id"]): (i, j)
-                for i, fid in enumerate(ids)
-                for j, src in enumerate(source_specs)
-            }
-            records.sort(key=lambda r: rank[r["fov_id"], r["source_id"]])
-            manifest = pd.DataFrame(records)
-            manifest.to_parquet(output / "manifest.parquet.tmp", index=False)
-            (output / "manifest.parquet.tmp").replace(output / "manifest.parquet")
-            atomic_json(
-                output / "invocation.json",
-                {
-                    "wall_seconds": time.perf_counter() - start_run,
-                    "completed_shards": len(records),
-                    "resumed_shards": int(manifest.resumed.sum()),
-                    "workers": workers,
-                    "threads_per_worker": threads_per_worker
-                    if description["name"] == "cp_measure"
-                    else None,
-                },
-            )
-            (output / "_SUCCESS.tmp").write_text(digest(spec))
-            (output / "_SUCCESS.tmp").replace(output / "_SUCCESS")
-    print(f"[{label}] Extraction complete | {output / '_SUCCESS'}", flush=True)
-    return manifest
+def check(path, config):
+    if path.exists() and json.loads(path.read_text()) != config:
+        raise ValueError(f"{path}: configuration changed, choose a new output root")
 
 
-def _tasks(ids, plan):
-    if plan is None:
-        return ((fid, None) for fid in ids)
-    groups = plan.groupby("fov_id", sort=False).indices
-    return ((fid, plan.iloc[groups.get(fid, [])].reset_index(drop=True)) for fid in ids)
+@lru_cache(maxsize=4)
+def feature_catalog(root, names):
+    """Publish a shared catalog atomically, even when CP workers start together."""
+    path = root / "features.json"
+    if not path.exists():
+        tmp = root / f".features.{getpid()}.tmp"
+        tmp.write_text(json.dumps(names))
+        try:
+            path.hardlink_to(tmp)
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink()
+    check(path, list(names))
+    return digest(names)
 
 
-def _serial_fovs(tasks, sources, output, profiler, crop_policy, spec, threads, on_progress):
-    from contextlib import nullcontext
-
-    from threadpoolctl import threadpool_limits
-
-    limits = (
-        threadpool_limits(limits=threads)
-        if spec["profiler"]["name"] == "cp_measure"
-        else nullcontext()
-    )
-    with limits:
-        for fid, selected in tasks:
-            yield _profile_fov(
-                fid,
-                sources[0],
-                sources,
-                output,
-                profiler,
-                crop_policy,
-                spec,
-                selected,
-                on_progress=on_progress,
-            )
-
-
-def _profile_fov(
-    fid,
-    reference,
-    sources,
-    output,
-    profiler,
-    crop_policy,
-    spec,
-    anchors_override=None,
-    stop_event=None,
-    on_progress=None,
-):
-    """One task owns one FOV's anchors and all its independent source shards."""
-    source_specs = spec["sources"]
-    if on_progress is not None:
-        on_progress(fid, None)
-    records = []
-    # A completely resumed FOV only needs its saved plan and shard markers.
-    from functools import cache
-
-    @cache
-    def reference_data():
-        planes = reference.read_fov(fid, channels=[], include_masks=True)
-        masks = {kind: planes["labels", kind] for kind in ("nuclei", "cells")}
-        objects, relationships = reference.object_tables(fid)
-        return masks, objects, relationships
-
-    anchors = anchors_override
-    if anchors is None:
-        masks, objects, relationships = reference_data()
-        anchors = make_anchors(
-            fid, objects, relationships, masks["nuclei"], masks["cells"], crop_policy
-        )
-    anchor_path = output / "anchors" / f"{fid}.parquet"
-    if not anchor_path.exists():
-        temp = anchor_path.with_suffix(".parquet.tmp")
-        anchors.to_parquet(temp, index=False)
-        temp.replace(anchor_path)
-    else:
-        # Detect incompatible anchor edits even when restarting the same run.
-        saved = pd.read_parquet(anchor_path)
-        pd.testing.assert_frame_equal(saved, anchors, check_dtype=False)
-    anchor_json = anchors.to_json()
-    for source, source_spec in zip(sources, source_specs):
-        if stop_event is not None and stop_event.is_set():
-            from concurrent.futures import CancelledError
-
-            raise CancelledError("Profiling stopped between shards")
-        record = _source_shard(
-            fid,
-            reference,
-            source,
-            source_spec,
-            output,
-            profiler,
-            spec,
-            reference_data,
-            anchors,
-            anchor_json,
-        )
-        records.append(record)
-        if on_progress is not None:
-            on_progress(fid, record)
-    return records
-
-
-def _source_shard(
-    fid,
-    reference,
-    source,
-    source_spec,
-    output,
-    profiler,
-    spec,
-    reference_data,
-    anchors,
-    anchor_json,
-):
-    """Write one source/FOV in a staging directory, or reuse its committed shard."""
-    run_id, feature_set_id = spec["profile_run_id"], spec["feature_set_id"]
-    channels = spec["channels"]
-    source_id = source_spec["source_id"]
-    unit_id = digest([source_id, fid])[:24]
-    unit_fingerprint = digest([run_id, source.spec["items"][fid], anchor_json])
-    destination = output / "shards" / unit_id
-    if destination.exists():
-        done = json.loads((destination / "complete.json").read_text())
-        if (
-            done["fingerprint"] != unit_fingerprint
-            or not (destination / "features.parquet").is_file()
-        ):
-            raise ValueError("Invalid completed profiling shard")
-        return {**done, "resumed": True}
-    temp = output / "shards" / ("." + unit_id + "." + uuid.uuid4().hex)
-    temp.mkdir()
-    start = time.perf_counter()
-    try:
-        masks, objects, relationships = reference_data()
-        before = time.perf_counter()
+def profile_field(task, sources, root, channels, threads, model=None):
+    fid, anchors = task
+    masks = None
+    for i, source in enumerate(sources):
+        path = root / "shards" / f"{fid}.{i}.parquet"
+        label = f"[{root.name}] {fid} | source {i + 1}/{len(sources)}"
+        if path.exists():
+            if not (root / "features.json").is_file():
+                raise ValueError("Missing feature catalog for resumed shards")
+            print(f"{label} | resumed", flush=True)
+            continue
         planes = source.read_fov(fid, channels=channels, include_masks=False)
-        read_seconds = time.perf_counter() - before
-        images = {c: planes[("intensity", c)] for c in channels}
-        if any(a.shape != masks["nuclei"].shape for a in images.values()):
-            raise ValueError("Intensity/reference-mask shapes differ")
-        image_rows = source.images.loc[
-            source.images.fov_id.eq(fid)
-            & source.images.role.eq("intensity")
-            & source.images.channel.isin(channels)
-        ]
-        context = FOVContext(fid, images, image_rows, masks, objects, relationships, anchors)
-        common = {
-            "profile_run_id": run_id,
-            "feature_set_id": feature_set_id,
-            "source_id": source_id,
-            "dataset_id": source.spec["dataset_id"],
-            "variant_id": source_spec["variant_id"],
-            "fov_id": fid,
-            "mask_set_id": reference.fovs.loc[reference.fovs.fov_id.eq(fid), "mask_set_id"].iloc[0],
-        }
-        before = time.perf_counter()
-        count = _write_batches(
-            temp / "features.parquet",
-            output / "warnings" / f"{unit_id}.jsonl",
-            profiler,
-            context,
-            spec,
-            common,
-        )
-        profile_seconds = time.perf_counter() - before
-        for s in (reference, source):
-            if (s.root / "_SUCCESS").read_text().strip() != s.fingerprint:
-                raise RuntimeError("Image collection changed during profiling")
-        done = {
-            "fingerprint": unit_fingerprint,
-            "source_id": source_id,
-            "fov_id": fid,
-            "feature_uri": f"shards/{unit_id}/features.parquet",
-            "n_rows": count,
-            "n_nuclei": len(anchors),
-            "n_eligible": int(anchors.eligible.sum()),
-            "read_seconds": read_seconds,
-            "profile_write_seconds": profile_seconds,
-            "elapsed_seconds": time.perf_counter() - start,
-            "resumed": False,
-            "worker_pid": os.getpid(),
-        }
-        atomic_json(temp / "complete.json", done)
-        temp.rename(destination)
-        return done
-    finally:
-        if temp.exists():
-            shutil.rmtree(temp)
+        images = {c: planes["intensity", c] for c in channels}
+        dims = source.fovs.loc[source.fovs.fov_id.eq(fid), ["height", "width"]].iloc[0]
+        if any(x.shape != tuple(dims) for x in images.values()):
+            raise ValueError(f"{fid}: unexpected image dimensions")
+        if model is None:
+            if masks is None:
+                masks = masks_for(sources[0], fid)
+                objects, _ = sources[0].object_tables(fid)
+            with threadpool_limits(threads), warnings.catch_warnings(record=True) as caught:
+                blocks = list(cp_measure.measure(images, anchors, masks, objects))
+            if caught:
+                messages = sorted({str(w.message) for w in caught})
+                path.with_suffix(".warnings.txt").write_text("\n".join(messages))
+        else:
+            blocks = list(model.measure(images, anchors))
+        matrix = pd.concat(blocks, axis=1, verify_integrity=True)
+        frame = anchors[["object_id"]].reset_index(drop=True)
+        frame["features"] = list(matrix.to_numpy(dtype=np.float32))
+        frame.attrs["schema_id"] = feature_catalog(root, tuple(matrix.columns))
+        frame.attrs["fov_id"] = fid
+        frame.attrs["source"] = source.fingerprint
+        tmp = path.with_suffix(".tmp")
+        frame.to_parquet(tmp, index=False, engine="pyarrow")
+        tmp.replace(path)
+        print(f"{label} | committed {len(frame):,} nuclei", flush=True)
 
 
-def _write_batches(path, warning_path, profiler, context, spec, common):
-    """Stream feature vectors to Parquet and check observation identities."""
-    description = spec["profiler"]
-    batch_size = spec["batch_size"]
-    schema = feature_schema(len(description["feature_names"]))
-    count, seen = 0, set()
-    batches = profiler.profile_fov(context, batch_size)
-    if description["name"] == "cp_measure":
-        batches = logged_cp_batches(batches, warning_path, common)
-    with pq.ParquetWriter(path, schema, compression="zstd") as writer:
-        for batch in batches:
-            table = feature_table(
-                batch.observations,
-                batch.values,
-                context,
-                common=common,
-                schema=schema,
-                description=description,
+def init_worker(paths, *settings):
+    from utils.fov_ingestion.collection import MicroscopyCollection
+
+    global worker_args
+    worker_args = ([MicroscopyCollection(p) for p in paths], *settings)
+
+
+def worker(task):
+    profile_field(task, *worker_args)
+
+
+def run_backend(args, name, sources, cohort, plan):
+    root = args.output / name
+    (root / "shards").mkdir(parents=True, exist_ok=True)
+    model = None
+    if name == "morphem":
+        from .morphem import MorphEmProfiler
+
+        with stage(name, "Resolving MorphEm checkpoint"):
+            model = MorphEmProfiler(
+                device=args.device, cache_dir=args.cache_dir, local_files_only=args.local_files_only
             )
-            for obs in batch.observations.to_dict("records"):
-                key = (obs["object_id"], obs["crop_id"], tuple(obs["channels"]))
-                if key in seen:
-                    raise ValueError("Duplicate feature observation")
-                seen.add(key)
-            writer.write_table(table)
-            count += len(table)
-    if description["name"] == "morphem":
-        expected = {
-            (r.object_id, r.crop_id, (channel,))
-            for r in context.anchors.loc[context.anchors.eligible.eq(True)].itertuples(index=False)
-            for channel in context.images
+        settings = {"model": recipe.MORPHEM_MODEL, "revision": model.revision}
+    else:
+        settings = {
+            "version": version("cp-measure"),
+            "compartments": list(recipe.COMPARTMENTS),
+            "families": list(recipe.CP_FAMILIES),
+            "scales": list(recipe.TEXTURE_SCALES),
+            "levels": recipe.GRAY_LEVELS,
+            "pairs": recipe.CHANNEL_PAIRS,
         }
-        if seen != expected:
-            raise ValueError("MorphEm output did not cover every eligible nucleus/channel")
-    return count
+    spec = {"format": "dense-v1", "backend": name, "cohort": cohort, "settings": settings}
+    check(root / "run.json", spec)
+    save_json(root / "run.json", spec)
+    marker = root / "_SUCCESS"
+    marker.unlink(missing_ok=True)
+    tasks = plan.groupby("fov_id", sort=True)
+    options = root, args.channels, args.threads_per_worker
+    with stage(name, f"Profiling {len(tasks):,} FOVs × {len(sources)} sources") as update:
+        if name == "cp" and args.workers > 1:
+            with ProcessPoolExecutor(
+                args.workers,
+                mp_context=mp.get_context("spawn"),
+                initializer=init_worker,
+                initargs=([s.root for s in sources], *options),
+            ) as pool:
+                pending = [pool.submit(worker, task) for task in tasks]
+                for i, future in enumerate(as_completed(pending), 1):
+                    future.result()
+                    update(f"{i:,}/{len(tasks):,} FOVs")
+        else:
+            for i, task in enumerate(tasks, 1):
+                profile_field(task, sources, *options, model)
+                update(f"{i:,}/{len(tasks):,} FOVs")
+        if any((s.root / "_SUCCESS").read_text().strip() != s.fingerprint for s in sources):
+            raise ValueError("Input changed during profiling")
+        marker.write_text(digest(spec))
+        update(f"Saved {marker}", announce=True)
+
+
+def extract(args, sources, labels):
+    root = args.output
+    ids = sorted(set.intersection(*(set(s.spec["items"]) for s in sources)))
+    with stage("prepare", f"Validating {len(ids):,} common FOVs"):
+        validate(sources, ids, args.channels)
+    if len(set(labels)) != len(labels):
+        labels = [f"{label} ({i})" for i, label in enumerate(labels)]
+    config = {
+        "sources": [s.fingerprint for s in sources],
+        "labels": labels,
+        "channels": list(args.channels),
+        "strata": list(recipe.STRATA),
+        "cap": recipe.MAX_PER_STRATUM,
+        "seed": args.seed,
+        "crop_size": recipe.CROP_SIZE,
+        "format": "dense-v1",
+    }
+    if any(root.is_relative_to(s.root) or s.root.is_relative_to(root) for s in sources):
+        raise ValueError("Keep profile outputs separate from image collections")
+    if args.dry_run:
+        plan = sample(sources[0], ids, args.seed)
+        print(f"[prepare] {len(plan):,} selected nuclei | {len(sources)} sources", flush=True)
+        return
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".pipeline.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path = root / "sampling_plan.parquet"
+        identity = root / "cohort.json"
+        if identity.exists():
+            with stage("prepare", "Checking and reusing saved sampling plan"):
+                plan = pd.read_parquet(path)
+                check(identity, dict(config, plan_digest=digest(plan.to_json())))
+        else:
+            if any(p.name != ".pipeline.lock" for p in root.iterdir()):
+                raise ValueError("Choose an empty output directory for a new run")
+            plan = sample(sources[0], ids, args.seed)
+            plan.to_parquet(path, index=False)
+            save_json(identity, dict(config, plan_digest=digest(plan.to_json())))
+        print(f"[prepare] Shared cohort ready | {len(plan):,} selected nuclei", flush=True)
+        for name in args.profilers:
+            run_backend(args, name, sources, json.loads(identity.read_text()), plan)
