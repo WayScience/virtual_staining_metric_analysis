@@ -141,9 +141,14 @@ def run_backend(args, name, sources, cohort, plan):
     if name == "morphem":
         from .morphem import MorphEmProfiler
 
+        path = root / "run.json"
+        revision = json.loads(path.read_text())["settings"]["revision"] if path.exists() else None
         with stage(name, "Resolving MorphEm checkpoint"):
             model = MorphEmProfiler(
-                device=args.device, cache_dir=args.cache_dir, local_files_only=args.local_files_only
+                revision=revision,
+                device=args.device,
+                cache_dir=args.cache_dir,
+                local_files_only=args.local_files_only,
             )
         settings = {"model": recipe.MORPHEM_MODEL, "revision": model.revision}
     else:
