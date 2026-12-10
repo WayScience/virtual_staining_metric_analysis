@@ -159,9 +159,25 @@ def report_profiles(root, output=None, seed=recipe.SEED, *, groups=None, no_embe
         children = [root / k for k in ("cp", "morphem") if (root / k / "_SUCCESS").exists()]
         if not children:
             raise ValueError(f"No completed profiles under {root}")
+        selected = dict.fromkeys(children, groups)
+        if groups is not None:
+            available = {}
+            for child in children:
+                spec = json.loads((child / "run.json").read_text())
+                names = json.loads((child / "features.json").read_text())
+                names = [name for name in names if name.count("/") != 2]
+                available[child] = profile_groups(names, spec["backend"])
+            keys = {key for child_groups in available.values() for key in child_groups}
+            if not groups or set(groups) - keys:
+                raise ValueError(f"Select groups from {sorted(keys)}")
+            selected = {
+                child: [key for key in groups if key in available[child]] for child in children
+            }
         for child in children:
+            if selected[child] == []:
+                continue
             target = Path(output) / child.name if output else None
-            report_profiles(child, target, seed, groups=groups, no_embed=no_embed)
+            report_profiles(child, target, seed, groups=selected[child], no_embed=no_embed)
         return
     folder = (Path(output) if output else root / "report" / "processed").resolve()
     if folder == root or folder in root.parents or folder.is_relative_to(root / "shards"):
