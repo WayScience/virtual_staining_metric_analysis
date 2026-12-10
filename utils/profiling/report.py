@@ -98,6 +98,8 @@ def profile_groups(names, backend):
         key = "/".join(parts[:2]) if backend == "cp" else parts[0]
         if any(part in ("", ".", "..") for part in key.split("/")):
             raise ValueError(f"Invalid feature group: {key}")
+        if backend == "morphem" and key == "joint":
+            key = "channel/joint"  # Keep the channel distinct from the aggregate.
         groups.setdefault(key, []).append(i)
     return groups
 
