@@ -1,6 +1,7 @@
 """Evaluate paired IQA on the exact saved profiling crops."""
 
 import argparse
+import math
 from pathlib import Path
 
 from utils.profiling import recipe
@@ -19,6 +20,9 @@ def main(argv=None):
     run.add_argument("--profiling-root", type=Path, help="Shared cohort directory, not a backend")
     run.add_argument("--channels", nargs="+", default=list(recipe.CHANNELS))
     run.add_argument("--metrics", nargs="+", default=["all"], help="all or selected IQA names")
+    run.add_argument(
+        "--spectral-noise-floor", type=float, help="Fixed FFT power floor (default: 0)"
+    )
     run.add_argument("--output-root", "--output", dest="output", type=Path)
     run.add_argument(
         "--run-name", default="production", help="Subdirectory under configured IQA output"
@@ -32,6 +36,9 @@ def main(argv=None):
     )
     run.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    floor = args.spectral_noise_floor
+    if floor is not None and (not math.isfinite(floor) or floor < 0):
+        parser.error("--spectral-noise-floor must be finite and nonnegative")
     if args.run_name in ("", ".", "..") or "/" in args.run_name or "\\" in args.run_name:
         parser.error("--run-name must be a single directory name")
     for name in ("workers", "threads_per_worker", "batch_size", "limit_fovs"):

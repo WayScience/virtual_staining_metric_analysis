@@ -8,6 +8,7 @@ from importlib.metadata import version
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import torch
 from threadpoolctl import threadpool_limits
 
@@ -71,7 +72,9 @@ def read_crops(source, fid, anchors, channels):
 def load_field(task, sources, channels):
     fid, anchors, pending = task
     reference = read_crops(sources[0], fid, anchors, channels)
-    variants = [(i, read_crops(sources[i], fid, anchors, channels)) for i in pending]
+    variants = [
+        (i, names, read_crops(sources[i], fid, anchors, channels)) for i, names in pending.items()
+    ]
     return fid, anchors, reference, variants
 
 
@@ -109,6 +112,33 @@ def result_frame(anchors, channels, scores, source, label, reference):
     return pd.concat(blocks, ignore_index=True)
 
 
+def extended_spec(path, spec, floor):
+    """Allow only additive metric changes; inherit a previously frozen floor."""
+    saved = json.loads(path.read_text()) if path.exists() else {}
+    previous = saved.get("metrics", [])
+    if floor is None:
+        floor = saved.get("spectral_noise_floor", 0.0)
+    expected = dict(spec, metrics=previous)
+    if "spectral_pcc" in previous:
+        expected["spectral_noise_floor"] = floor
+    check(path, expected)
+    names = list(dict.fromkeys(previous + spec["metrics"]))
+    if "spectral_pcc" in names:
+        expected["spectral_noise_floor"] = floor
+    return dict(expected, metrics=names)
+
+
+def missing_metrics(path, names, rows):
+    """Atomic shards contain whole metric blocks, including any NaN scores."""
+    if not path.exists():
+        return names
+    column = pq.ParquetFile(path).read(columns=["metric_name"])[0]
+    counts = {v["values"]: v["counts"] for v in column.value_counts().to_pylist()}
+    if not counts or counts.keys() - set(names) or any(n != rows for n in counts.values()):
+        raise ValueError(f"{path}: unexpected or incomplete metric blocks")
+    return [name for name in names if name not in counts]
+
+
 def run_metrics(args, sources, labels):
     if len(sources) < 2:
         raise ValueError("Select at least one degraded source")
@@ -117,7 +147,7 @@ def run_metrics(args, sources, labels):
         if root.is_relative_to(protected) or protected.is_relative_to(root):
             raise ValueError("Keep IQA outputs separate from profiling and image collections")
     cohort, plan = load_plan(args.profiling_root, sources, args.channels, args.limit_fovs)
-    spec = {
+    requested = {
         "format": "object-iqa-v1",
         "profiling_cohort": cohort,
         "plan_digest": digest(plan.to_json()),
@@ -131,10 +161,11 @@ def run_metrics(args, sources, labels):
         "batch_size": args.batch_size,
         "versions": {name: version(name) for name in ("torch", "torchmetrics", "torchvision")},
     }
-    check(root / "run.json", spec)
+    manifest = root / "run.json"
+    spec = extended_spec(manifest, requested, args.spectral_noise_floor)
     print(
         f"[iqa] {plan.fov_id.nunique():,} FOVs | {len(plan):,} saved nuclei | "
-        f"{len(sources) - 1} variants × {len(args.channels)} channels × {len(args.metrics)} metrics | "
+        f"{len(sources) - 1} variants × {len(args.channels)} channels × {len(spec['metrics'])} metrics | "
         f"{args.device} | {args.workers} readers",
         flush=True,
     )
@@ -143,27 +174,38 @@ def run_metrics(args, sources, labels):
     root.mkdir(parents=True, exist_ok=True)
     with (root / ".pipeline.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        check(root / "run.json", spec)
-        if not (root / "run.json").exists() and any(
-            p.name != ".pipeline.lock" for p in root.iterdir()
-        ):
+        spec = extended_spec(manifest, requested, args.spectral_noise_floor)
+        if not manifest.exists() and any(p.name != ".pipeline.lock" for p in root.iterdir()):
             raise ValueError("Choose an empty output directory for a new run")
-        save_json(root / "run.json", spec)
-        plan.to_parquet(root / "sampling_plan.parquet", index=False, compression="zstd")
         shards = root / "shards"
-        shards.mkdir(exist_ok=True)
         marker = root / "_SUCCESS"
-        marker.unlink(missing_ok=True)
         tasks = []
+        needed = set()
         for fid, anchors in plan.groupby("fov_id", sort=True):
-            pending = [
-                i for i in range(1, len(sources)) if not (shards / f"{fid}.{i}.parquet").exists()
-            ]
+            pending = {}
+            for i in range(1, len(sources)):
+                names = missing_metrics(
+                    shards / f"{fid}.{i}.parquet",
+                    spec["metrics"],
+                    len(anchors) * len(args.channels),
+                )
+                if names:
+                    pending[i] = names
+                    needed.update(names)
             if pending:
                 tasks.append((fid, anchors, pending))
+        marker.unlink(missing_ok=True)
+        save_json(manifest, spec)
+        plan.to_parquet(root / "sampling_plan.parquet", index=False, compression="zstd")
+        shards.mkdir(exist_ok=True)
         if tasks:
             torch.set_num_threads(args.threads_per_worker)
-            evaluator = BatchEvaluator(args.metrics, device=args.device, batch_size=args.batch_size)
+            evaluator = BatchEvaluator(
+                sorted(needed),
+                device=args.device,
+                batch_size=args.batch_size,
+                noise_floor=spec.get("spectral_noise_floor", 0.0),
+            )
             with (
                 threadpool_limits(args.threads_per_worker),
                 stage("iqa", "Evaluating crops") as update,
@@ -171,12 +213,14 @@ def run_metrics(args, sources, labels):
                 for n, (fid, anchors, reference, variants) in enumerate(
                     prefetched(tasks, sources, args.channels, args.workers), 1
                 ):
-                    for i, degraded in variants:
-                        scores = evaluator(degraded, reference)
+                    for i, names, degraded in variants:
+                        scores = evaluator(degraded, reference, names)
                         frame = result_frame(
                             anchors, args.channels, scores, sources[i], labels[i], sources[0]
                         )
                         path = shards / f"{fid}.{i}.parquet"
+                        if path.exists():
+                            frame = pd.concat([pd.read_parquet(path), frame], ignore_index=True)
                         tmp = path.with_suffix(".tmp")
                         frame.to_parquet(tmp, index=False, compression="zstd")
                         tmp.replace(path)

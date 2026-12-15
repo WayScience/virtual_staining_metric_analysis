@@ -8,17 +8,35 @@ from torchmetrics.functional.image import (
     structural_similarity_index_measure,
 )
 
-from utils.custom_metrics import ForegroundPSNR, ForegroundSSIM, ReusableDISTS, ReusableLPIPS
+from utils.custom_metrics import (
+    ForegroundPSNR,
+    ForegroundSSIM,
+    ReusableDISTS,
+    ReusableLPIPS,
+    spectral_pcc,
+)
 from utils.metric_spec import MetricSpec
 
-METRICS = ("ssim", "psnr", "mae", "lpips", "dists", "foreground_ssim", "foreground_psnr")
+METRICS = (
+    "ssim",
+    "psnr",
+    "mae",
+    "lpips",
+    "dists",
+    "foreground_ssim",
+    "foreground_psnr",
+    "spectral_pcc",
+)
 
 
-def build_metric_specs(names=METRICS):
+def build_metric_specs(names=METRICS, *, noise_floor=0.0):
     """Preserve the absolute-response settings without loading unselected networks."""
     if not names or len(set(names)) != len(names) or set(names) - set(METRICS):
         raise ValueError(f"Select distinct metrics from {METRICS}")
     factories = {
+        "spectral_pcc": lambda: MetricSpec(
+            "spectral_pcc", spectral_pcc, {"noise_floor": noise_floor}
+        ),
         "ssim": lambda: MetricSpec(
             "ssim",
             structural_similarity_index_measure,
@@ -59,7 +77,7 @@ def build_metric_specs(names=METRICS):
 class BatchEvaluator:
     """FP32 inference; share each device batch across persistent, stateless metrics."""
 
-    def __init__(self, names, *, device="cuda", batch_size=36):
+    def __init__(self, names, *, device="cuda", batch_size=36, noise_floor=0.0):
         self.device = torch.device(device)
         if self.device.type == "cuda" and (
             not torch.cuda.is_available()
@@ -69,7 +87,7 @@ class BatchEvaluator:
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
         self.batch_size = batch_size
-        self.specs = build_metric_specs(names)
+        self.specs = build_metric_specs(names, noise_floor=noise_floor)
         if self.device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
@@ -78,7 +96,7 @@ class BatchEvaluator:
                 spec.metric.to(device=self.device, dtype=torch.float32).eval()
 
     @torch.inference_mode()
-    def __call__(self, degraded, reference):
+    def __call__(self, degraded, reference, names=None):
         """Score matching (objects, channels, height, width) normalized crops."""
         if degraded.shape != reference.shape or reference.ndim != 4 or not reference.size:
             raise ValueError("Expected matching nonempty NCHW crops")
@@ -87,7 +105,7 @@ class BatchEvaluator:
                 raise ValueError("IQA inputs must be finite and in [0, 1]")
         shape = reference.shape[:2]
         arrays = [x.reshape(-1, 1, *x.shape[-2:]) for x in (degraded, reference)]
-        scores = {name: [] for name in self.specs}
+        scores = {name: [] for name in (self.specs if names is None else names)}
         for start in range(0, len(arrays[0]), self.batch_size):
             pair = [
                 torch.as_tensor(
@@ -95,10 +113,11 @@ class BatchEvaluator:
                 )
                 for x in arrays
             ]
-            for name, spec in self.specs.items():
+            for name, parts in scores.items():
+                spec = self.specs[name]
                 inputs = [x.expand(-1, spec.input_channels, -1, -1) for x in pair]
                 values = spec.aggregate_samples(spec.metric(*inputs, **dict(spec.kwargs)))
                 if values.shape != (len(pair[0]),):
                     raise ValueError(f"{name}: expected one score per object/channel")
-                scores[name].append(values.cpu().numpy())
+                parts.append(values.cpu().numpy())
         return {name: np.concatenate(parts).reshape(shape) for name, parts in scores.items()}
