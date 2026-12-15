@@ -98,6 +98,8 @@ def profile_groups(names, backend):
         key = "/".join(parts[:2]) if backend == "cp" else parts[0]
         if any(part in ("", ".", "..") for part in key.split("/")):
             raise ValueError(f"Invalid feature group: {key}")
+        if backend == "morphem" and key == "joint":
+            key = "channel/joint"  # Keep the channel distinct from the aggregate.
         groups.setdefault(key, []).append(i)
     return groups
 
@@ -133,7 +135,9 @@ def plot(rows, backend, folder):
     from matplotlib import colormaps
     from matplotlib.figure import Figure
 
-    rows = rows.sample(frac=1, random_state=0)  # Avoid source-dependent occlusion.
+    # Draw all sources in one shuffled collection so no source is always on top.
+    order = np.random.default_rng(recipe.SEED).permutation(len(rows))
+    x, y = rows[["UMAP1", "UMAP2"]].to_numpy()[order].T
     UMAP_FOLDER.mkdir(parents=True, exist_ok=True)
     for filename, mirror in plot_files(backend).items():
         key = filename.removeprefix("umap_").removesuffix(".png")
@@ -142,7 +146,7 @@ def plot(rows, backend, folder):
         codes, labels = pd.factorize(rows[key], sort=True, use_na_sentinel=False)
         palette = "tab10" if len(labels) <= 10 else "tab20" if len(labels) <= 20 else "turbo"
         colors = colormaps[palette].resampled(len(labels))
-        ax.scatter(rows.UMAP1, rows.UMAP2, s=3, alpha=0.5, linewidths=0, c=colors(codes))
+        ax.scatter(x, y, s=3, alpha=0.5, linewidths=0, c=colors(codes[order]))
         for i, label in enumerate(labels):
             ax.scatter([], [], s=5, color=colors(i), label=str(label))
         ax.set(title=backend, xlabel="UMAP 1", ylabel="UMAP 2", aspect="equal")
@@ -159,9 +163,25 @@ def report_profiles(root, output=None, seed=recipe.SEED, *, groups=None, no_embe
         children = [root / k for k in ("cp", "morphem") if (root / k / "_SUCCESS").exists()]
         if not children:
             raise ValueError(f"No completed profiles under {root}")
+        selected = dict.fromkeys(children, groups)
+        if groups is not None:
+            available = {}
+            for child in children:
+                spec = json.loads((child / "run.json").read_text())
+                names = json.loads((child / "features.json").read_text())
+                names = [name for name in names if name.count("/") != 2]
+                available[child] = profile_groups(names, spec["backend"])
+            keys = {key for child_groups in available.values() for key in child_groups}
+            if not groups or set(groups) - keys:
+                raise ValueError(f"Select groups from {sorted(keys)}")
+            selected = {
+                child: [key for key in groups if key in available[child]] for child in children
+            }
         for child in children:
+            if selected[child] == []:
+                continue
             target = Path(output) / child.name if output else None
-            report_profiles(child, target, seed, groups=groups, no_embed=no_embed)
+            report_profiles(child, target, seed, groups=selected[child], no_embed=no_embed)
         return
     folder = (Path(output) if output else root / "report" / "processed").resolve()
     if folder == root or folder in root.parents or folder.is_relative_to(root / "shards"):

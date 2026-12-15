@@ -38,9 +38,19 @@ def main(argv=None):
     report.add_argument(
         "--no-embed", action="store_true", help="Save cleaned profiles/QC without PCA/UMAP"
     )
+    replot = commands.add_parser("replot", help="Redraw UMAP plots from saved coordinates")
+    replot.add_argument("--run", required=True, type=Path, help="Run or backend directory")
     for command in (run, report):
         command.add_argument("--seed", type=int, default=recipe.SEED)
     args = parser.parse_args(argv)
+    if args.command == "replot":
+        from .replot import replot_profiles
+
+        try:
+            replot_profiles(args.run)
+        except ValueError as exc:
+            replot.error(str(exc))
+        return
     if not 0 <= args.seed < 2**32:
         parser.error("Invalid seed")
     from .report import report_profiles

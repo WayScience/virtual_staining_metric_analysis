@@ -20,4 +20,5 @@ python -m utils.profiling run --output-root results/joint --workers 4 --device c
 - **CP:** ten independent compartment × channel profiles: `nuclei/<channel>` and `cells/<channel>`.
 	- Rows are single nuclei/single cell masks from segmetnation.
 - **MorphEm:** one `joint` plus five independent channel prifles.
-	- Rows correspond to MorphEM embedding of a crop centric to single nulcei + cell segmentation masks.
+	- Rows contain MorphEm embeddings of nucleus-centered intensity crops.
+	  Segmentation masks determine object eligibility and crop placement.
