@@ -36,6 +36,11 @@ dependencies = [
     "virtual_stain_flow @ git+https://github.com/WayScience/virtual_stain_flow.git@fe07aefaabc0c9553d9a64d05f21d65654704478"
 ]
 [project.optional-dependencies]
+profiling = [
+    "cp-measure==0.3.0",
+    "torch",
+    "threadpoolctl",
+]
 dev = [
     "pre-commit",
     "pytest",
@@ -59,3 +64,4 @@ markers = ["local_ingestion: Mounted-data PedCP smoke tests; explicit local opt-
 fov-ingest = "utils.fov_ingestion.cli:main"
 pedcp-ingest = "utils.pedcp_data_integration.cli:main"
 fov-degrade = "utils.degradation.cli:main"
+fov-profile = "utils.profiling.cli:main"
