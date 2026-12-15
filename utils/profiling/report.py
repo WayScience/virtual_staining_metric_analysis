@@ -135,7 +135,9 @@ def plot(rows, backend, folder):
     from matplotlib import colormaps
     from matplotlib.figure import Figure
 
-    rows = rows.sample(frac=1, random_state=0)  # Avoid source-dependent occlusion.
+    # Draw all sources in one shuffled collection so no source is always on top.
+    order = np.random.default_rng(recipe.SEED).permutation(len(rows))
+    x, y = rows[["UMAP1", "UMAP2"]].to_numpy()[order].T
     UMAP_FOLDER.mkdir(parents=True, exist_ok=True)
     for filename, mirror in plot_files(backend).items():
         key = filename.removeprefix("umap_").removesuffix(".png")
@@ -144,7 +146,7 @@ def plot(rows, backend, folder):
         codes, labels = pd.factorize(rows[key], sort=True, use_na_sentinel=False)
         palette = "tab10" if len(labels) <= 10 else "tab20" if len(labels) <= 20 else "turbo"
         colors = colormaps[palette].resampled(len(labels))
-        ax.scatter(rows.UMAP1, rows.UMAP2, s=3, alpha=0.5, linewidths=0, c=colors(codes))
+        ax.scatter(x, y, s=3, alpha=0.5, linewidths=0, c=colors(codes[order]))
         for i, label in enumerate(labels):
             ax.scatter([], [], s=5, color=colors(i), label=str(label))
         ax.set(title=backend, xlabel="UMAP 1", ylabel="UMAP 2", aspect="equal")
