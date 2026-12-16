@@ -26,6 +26,7 @@ import tifffile as tiff
 import torch
 
 from .iqa_metrics.metrics import build_metric_specs
+from .metric_normalization import DOCUMENTED_METRIC_BOUNDS
 from .metric_spec import MetricSpec
 
 
@@ -74,7 +75,7 @@ def build_absolute_response_metric_specs() -> dict[str, MetricSpec]:
         Mapping from metric name to configured metric specification.
     :rtype: dict[str, MetricSpec]
     """
-    return build_metric_specs()
+    return build_metric_specs(names=tuple(DOCUMENTED_METRIC_BOUNDS))
 
 
 def validate_reference_image(image: np.ndarray) -> np.ndarray:
