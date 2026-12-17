@@ -254,10 +254,16 @@ def test_ingest_dryrun_resume_pixels_and_mount_free_report(synthetic, monkeypatc
     with pytest.warns(UserWarning, match="Skipped 19"):
         assert pipeline.ingest_prepared(config, cohort="reference")["reference"].resumed.all()
     collection = MicroscopyCollection(a.collection)
+    assert collection.packed and not (a.collection / "fovs").exists()
     planes = collection.read_fov(collection.fovs.fov_id.iloc[0], normalize=False)
     assert len(planes) == 8
     assert {channel for role, channel in planes if role == "intensity"} == {
-        "IllumER", "IllumRNA", "IllumAGP", "IllumMito", "IllumDNA", "IllumBrightfield"
+        "IllumER",
+        "IllumRNA",
+        "IllumAGP",
+        "IllumMito",
+        "IllumDNA",
+        "IllumBrightfield",
     }
     for (role, channel), plane in planes.items():
         expected = (
@@ -356,7 +362,8 @@ def test_training_selection_independent_resume_and_offline_report(training_synth
     reference_spec = MicroscopyCollection(reference.collection).spec
     reference_files = {
         path: (path.stat().st_mtime_ns, path.read_bytes())
-        for path in (reference.collection / "fovs").rglob("*")
+        for path in reference.collection.rglob("*")
+        if path.name != ".ingest.lock"
         if path.is_file()
     }
     stale_qc = outputs["density_1000"].figures / "qc_retention.png"
@@ -365,16 +372,22 @@ def test_training_selection_independent_resume_and_offline_report(training_synth
     plot_counts = Mock(wraps=plots.plot_counts)
     monkeypatch.setattr(plots, "plot_counts", plot_counts)
     paths = pipeline.prepare(config)
-    preparation = [call.args[0] for call in plot_counts.call_args_list
-                   if call.args[1].name == "preparation_retention.png"]
+    preparation = [
+        call.args[0]
+        for call in plot_counts.call_args_list
+        if call.args[1].name == "preparation_retention.png"
+    ]
     assert len(preparation) == 6 and all(frame.shape == (6, 5) for frame in preparation)
     for counts in preparation[1:]:
         assert counts.columns[:3].tolist() == ["Raw", "TIFF complete", "QC passed"]
         assert "Select training cohort" in counts.columns[3]
         assert counts.iloc[:, 3].tolist() == counts.Annotated.tolist() == [1, 0, 1, 0, 1, 0]
         assert counts.iloc[:, :3].equals(preparation[0].iloc[:, :3])
-    assert [call.args[1] for call in plot_counts.call_args_list
-            if call.args[1].name == "qc_retention.png"] == [reference.figures / "qc_retention.png"]
+    assert [
+        call.args[1]
+        for call in plot_counts.call_args_list
+        if call.args[1].name == "qc_retention.png"
+    ] == [reference.figures / "qc_retention.png"]
     assert not stale_qc.exists()
     assert paths == {name: a.export_parquet for name, a in outputs.items()}
     pd.testing.assert_frame_equal(pd.read_parquet(reference.export_parquet), baseline)
@@ -410,7 +423,8 @@ def test_training_selection_independent_resume_and_offline_report(training_synth
     assert MicroscopyCollection(reference.collection).spec == reference_spec
     assert {
         path: (path.stat().st_mtime_ns, path.read_bytes())
-        for path in (reference.collection / "fovs").rglob("*")
+        for path in reference.collection.rglob("*")
+        if path.name != ".ingest.lock"
         if path.is_file()
     } == reference_files
 
@@ -485,7 +499,6 @@ def test_training_outline_attrition_warns_and_empty_density_errors(training_synt
 
 @pytest.mark.local_ingestion
 def test_real_data_smoke(tmp_path, monkeypatch):
-    import json
     from pathlib import Path
 
     import numpy as np
@@ -541,9 +554,7 @@ def test_real_data_smoke(tmp_path, monkeypatch):
     collection = MicroscopyCollection(a.collection)
     planes = collection.read_fov(item["fov_id"], normalize=False)
     assert len(planes) == 8
-    provenance = json.loads(
-        (a.collection / "fovs" / item["fov_id"] / "provenance.json").read_text()
-    )
+    provenance = collection.provenance(item["fov_id"])
     for channel in r.CHANNELS:
         field_path = (
             a.raw

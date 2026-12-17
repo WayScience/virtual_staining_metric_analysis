@@ -6,6 +6,7 @@ from pathlib import Path
 import pandas as pd
 
 from utils.fov_ingestion.collection import MicroscopyCollection
+from utils.fov_ingestion.compact import compact
 from utils.fov_ingestion.ingest import KEYS, ingest, token
 from utils.pedcp_data_integration import plots
 from utils.pedcp_data_integration.artifacts import selected_artifacts
@@ -63,6 +64,8 @@ def _ingest_collection(config, artifacts, *, dry_run):
         raise ValueError(
             f"{artifacts.name}: no eligible FOVs with both outlines; ingestion is empty"
         )
+    if not dry_run:
+        compact(artifacts.collection, remove_loose=True)
     collection = None if dry_run else MicroscopyCollection(artifacts.collection)
     if artifacts.density is not None:
         if dry_run:
