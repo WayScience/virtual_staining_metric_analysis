@@ -54,6 +54,55 @@ def reference(tmp_path, inputs):
     return MicroscopyCollection(root)
 
 
+def test_pack_existing_pair(tmp_path, reference, monkeypatch):
+    from utils.degradation import pipeline
+    from utils.fov_ingestion.compact import compact
+    from utils.fov_ingestion.ingest import load_plane
+
+    transform = gaussian_spec(1)
+    out = tmp_path / transform.name / "trace"
+    degrade_collection(reference, out, transform)
+    loose = MicroscopyCollection(out)
+    expected = {
+        fid: (loose.read_fov(fid), loose.object_tables(fid), loose.provenance(fid))
+        for fid in loose.spec["items"]
+    }
+    compact(reference.root, remove_loose=True)
+    ref = MicroscopyCollection(reference.root)
+    assert ref.fingerprint == reference.fingerprint
+    mask = loose.images.loc[loose.images.role.eq("labels")].iloc[0]
+    np.testing.assert_array_equal(
+        load_plane(out, mask.image_id), expected[mask.fov_id][0]["labels", mask.channel]
+    )
+    monkeypatch.setattr(pipeline, "degradation_specs", lambda: [("trace", transform)])
+    pipeline.run(ref, tmp_path)
+    packed = MicroscopyCollection(out)
+    assert packed.packed and not (out / "fovs").exists()
+    assert packed.fingerprint == loose.fingerprint
+    assert degrade_collection(ref, out, transform).resumed.all()
+    for fid, (planes, tables, provenance) in expected.items():
+        actual = packed.read_fov(fid)
+        assert planes.keys() == actual.keys()
+        for key, plane in planes.items():
+            np.testing.assert_array_equal(plane, actual[key], strict=True)
+        for before, after in zip(tables, packed.object_tables(fid)):
+            pd.testing.assert_frame_equal(before, after)
+        assert packed.provenance(fid) == provenance
+
+
+def test_pack_failure_keeps_loose(reference, monkeypatch):
+    from utils.fov_ingestion import compact
+
+    def fail(*args):
+        raise ValueError("readback failed")
+
+    monkeypatch.setattr(compact, "_verify_pixels", fail)
+    with pytest.raises(ValueError, match="readback failed"):
+        compact.compact(reference.root, remove_loose=True)
+    original = MicroscopyCollection(reference.root)
+    assert not original.packed and original.read_fov(original.fovs.fov_id.iloc[0])
+
+
 def test_reference_and_six_blurs(tmp_path, reference):
     assert set(reference.metadata().cell_type) == {"test"}
     for level, transform in gaussian_specs():
