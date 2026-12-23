@@ -15,7 +15,9 @@ def main(argv=None):
     run.add_argument("--reference")
     sources = run.add_mutually_exclusive_group()
     sources.add_argument("--variants", nargs="+")
-    sources.add_argument("--degradations", nargs="+", default=list(recipe.DEGRADATIONS))
+    sources.add_argument(
+        "--degradations", nargs="+", default=["all"], help="Families (default: all 36 variants)"
+    )
     run.add_argument("--degradation-root")
     run.add_argument("--profiling-root", type=Path, help="Shared cohort directory, not a backend")
     run.add_argument("--channels", nargs="+", default=list(recipe.CHANNELS))
@@ -25,7 +27,7 @@ def main(argv=None):
     )
     run.add_argument("--output-root", "--output", dest="output", type=Path)
     run.add_argument(
-        "--run-name", default="production", help="Subdirectory under configured IQA output"
+        "--run-name", help="IQA output subdirectory (default: production_all for all families)"
     )
     run.add_argument("--workers", type=int, help="FOV readers (default: config pedcp.workers)")
     run.add_argument("--threads-per-worker", type=int, default=1)
@@ -36,6 +38,9 @@ def main(argv=None):
     )
     run.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.run_name is None:
+        full = args.variants is None and args.degradations == ["all"]
+        args.run_name = "production_all" if full else "production"
     floor = args.spectral_noise_floor
     if floor is not None and (not math.isfinite(floor) or floor < 0):
         parser.error("--spectral-noise-floor must be finite and nonnegative")

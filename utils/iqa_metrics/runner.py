@@ -20,7 +20,7 @@ from utils.profiling.runner import check, save_json, validate
 from .metrics import BatchEvaluator
 
 
-def load_plan(root, sources, channels, limit=None):
+def load_plan(root, sources, channels, limit=None, *, catalog_labels=None):
     """Require the frozen profiling cohort; never silently select different masks."""
     cohort = json.loads((root / "cohort.json").read_text())
     plan = pd.read_parquet(root / "sampling_plan.parquet")
@@ -28,9 +28,17 @@ def load_plan(root, sources, channels, limit=None):
         raise ValueError("Expected a current dense-v1 profiling cohort with 128-pixel crops")
     if digest(plan.to_json()) != cohort.get("plan_digest"):
         raise ValueError("Profiling sampling plan changed")
-    if sources[0].fingerprint != cohort["sources"][0] or any(
-        s.fingerprint not in cohort["sources"] for s in sources[1:]
-    ):
+    if len(cohort["labels"]) != len(cohort["sources"]):
+        raise ValueError("Profiling labels and sources must belong to the same cohort")
+    if sources[0].fingerprint != cohort["sources"][0]:
+        raise ValueError("IQA reference must belong to the saved profiling cohort")
+    # Catalog discovery verifies new variants. Never substitute a previously profiled source.
+    if catalog_labels is not None:
+        known = dict(zip(cohort["labels"], cohort["sources"], strict=True))
+        for label, source in zip(catalog_labels, sources, strict=True):
+            if label in known and known[label] != source.fingerprint:
+                raise ValueError(f"Changed profiling source: {label}")
+    elif any(s.fingerprint not in cohort["sources"] for s in sources[1:]):
         raise ValueError("IQA sources must belong to the saved profiling cohort")
     if set(channels) - set(cohort["channels"]):
         raise ValueError("IQA channels must belong to the saved profiling cohort")
@@ -146,7 +154,13 @@ def run_metrics(args, sources, labels):
     for protected in [args.profiling_root, *(s.root for s in sources)]:
         if root.is_relative_to(protected) or protected.is_relative_to(root):
             raise ValueError("Keep IQA outputs separate from profiling and image collections")
-    cohort, plan = load_plan(args.profiling_root, sources, args.channels, args.limit_fovs)
+    cohort, plan = load_plan(
+        args.profiling_root,
+        sources,
+        args.channels,
+        args.limit_fovs,
+        catalog_labels=labels if args.variants is None else None,
+    )
     requested = {
         "format": "object-iqa-v1",
         "profiling_cohort": cohort,
@@ -194,10 +208,6 @@ def run_metrics(args, sources, labels):
                     needed.update(names)
             if pending:
                 tasks.append((fid, anchors, pending))
-        marker.unlink(missing_ok=True)
-        save_json(manifest, spec)
-        plan.to_parquet(root / "sampling_plan.parquet", index=False, compression="zstd")
-        shards.mkdir(exist_ok=True)
         if tasks:
             torch.set_num_threads(args.threads_per_worker)
             evaluator = BatchEvaluator(
@@ -206,6 +216,11 @@ def run_metrics(args, sources, labels):
                 batch_size=args.batch_size,
                 noise_floor=spec.get("spectral_noise_floor", 0.0),
             )
+        marker.unlink(missing_ok=True)
+        save_json(manifest, spec)
+        plan.to_parquet(root / "sampling_plan.parquet", index=False, compression="zstd")
+        shards.mkdir(exist_ok=True)
+        if tasks:
             with (
                 threadpool_limits(args.threads_per_worker),
                 stage("iqa", "Evaluating crops") as update,
