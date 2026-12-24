@@ -8,6 +8,8 @@ For some reason the torchmetric non-functional versions of these metrics
     behind the metrics.
 """
 
+from functools import lru_cache
+
 import torch
 from torch import nn
 from torchmetrics.functional.image import structural_similarity_index_measure
@@ -20,6 +22,42 @@ from .custom_metric_utils import (
     _masked_mean,
     _reduce,
 )
+
+
+@lru_cache(maxsize=4)
+def _spectral_grid(height, width, device, dtype):
+    """Separable Tukey window (alpha=0.5) and unit-width FFT rings for square pixels."""
+
+    def tukey(n):
+        x = torch.linspace(-1, 1, n, device=device, dtype=dtype)
+        return torch.cos(torch.pi * (x.abs() - 0.5).clamp_min(0)).square()
+
+    window = torch.outer(tukey(height), tukey(width))
+    fy, fx = [torch.fft.fftfreq(n, device=device, dtype=dtype) for n in (height, width)]
+    rings = (torch.hypot(fy[:, None], fx) * max(height, width)).long().flatten()
+    counts = torch.bincount(rings).clamp_min(1)
+    return window, rings, counts
+
+
+def spectral_pcc(degraded, reference, *, noise_floor=0.0, reduction="none"):
+    """Spectral correlation weighted by reference ring power above a fixed noise floor."""
+    _check_paired_inputs(degraded, reference)
+    window, rings, counts = _spectral_grid(*reference.shape[-2:], reference.device, reference.dtype)
+
+    def spectrum(x):
+        # Shift first so even non-exactly representable constant crops center to zero.
+        x = x - x[..., :1, :1]
+        return torch.fft.fft2((x - x.mean((-2, -1), keepdim=True)) * window).flatten(1)
+
+    pred, target = spectrum(degraded), spectrum(reference)
+    power = target.abs().square()
+    sums = power.new_zeros((len(power), len(counts)))
+    sums.scatter_add_(1, rings.expand_as(power), power)
+    weights = (sums / counts - noise_floor).clamp_min(0)[:, rings]
+    cross = (weights * (pred * target.conj()).real).sum(1)
+    denom = ((weights * pred.abs().square()).sum(1) * (weights * power).sum(1)).sqrt()
+    scores = torch.where(denom < 1e-12, 0.0, cross / denom.clamp_min(1e-12))
+    return _reduce(scores.clamp(-1, 1), reduction)
 
 
 class ReusableLPIPS(nn.Module):
