@@ -1,4 +1,4 @@
-"""Type II variance analysis for IQA metric only analysis"""
+"""Type II variance (ANOVA) analysis for IQA metrics vs degradation."""
 
 import json
 
@@ -51,15 +51,20 @@ def fit_metric(groups: pd.DataFrame) -> pd.DataFrame:
 def metric_anova() -> pd.DataFrame:
     """Fit each metric by degradation family using the full IQA sampling plan."""
     paths = WorkflowPaths(load_project_config())
-    root = paths.reference.parent / "iqa_metrics" / "production"
+    root = paths.reference.parent / "iqa_metrics" / "production_all"
+    if not (root / "_SUCCESS").is_file():
+        raise FileNotFoundError(f"Expected a completed IQA run in {root}")
     spec = json.loads((root / "run.json").read_text())
     plan = pd.read_parquet(root / "sampling_plan.parquet").set_index(IDS)
     if not plan.index.is_unique:
         raise ValueError("Duplicate nuclei in the IQA sampling plan")
     catalog = pd.read_csv(paths.degradations / "degradation_catalog.csv")
     descriptors = catalog.set_index(["transform", "level"]).descriptor_json
+    labels = spec["labels"][1:]
+    if sorted(labels) != sorted(f"{family}/{level}" for family, level in descriptors.index):
+        raise ValueError("IQA variants do not match the full degradation catalog")
     parts = []
-    for i, label in enumerate(spec["labels"][1:], 1):
+    for i, label in enumerate(labels, 1):
         family, level = label.split("/")
         params = json.loads(descriptors.at[(family, level)])["parameters"]
         values = metric_values(root, spec, i, plan.index).astype(float)
@@ -76,5 +81,8 @@ def metric_anova() -> pd.DataFrame:
                 )
             )
     keys = ["transform_name", "metric_name"]
-    fits = pd.concat(parts).groupby(keys).apply(fit_metric)
-    return fits.reset_index(level=keys).reset_index(drop=True)
+    groups = pd.concat(parts).groupby(keys)
+    fits = groups.apply(fit_metric).reset_index(level=keys).reset_index(drop=True)
+    if not np.isfinite(fits.eta2).all():
+        raise ValueError("Undefined effect sizes in the production ANOVA")
+    return fits
