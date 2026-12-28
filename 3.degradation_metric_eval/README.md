@@ -1,6 +1,6 @@
 # Object-attributed degradation IQA
 
-Compare the completed PedCP90 reference collection with the **same six Gaussian blur datasets used by profiling**, using the saved profiling sampling plan.
+Compare the PedCP90 reference with **all 36 production variants** (six families × six magnitudes) using the saved profiling sampling plan.
 
 ## Run
 
@@ -10,27 +10,17 @@ bash 3.degradation_metric_eval/run.sh
 ```
 
 - Reference: `<large_output_root>/pedcp90/reference`.
-- Degradations: `<large_output_root>/pedcp90/degradation/full/gaussian_blur/`.
-- Frozen cohort: `<large_output_root>/pedcp90/profiling/production/`.
-- IQA output: `<large_output_root>/pedcp90/iqa_metrics/production/`.
-- Device: `cuda`, with FP32 and TF32 disabled, as in MorphEm. Explicitly use
-  `--device cpu` if CUDA is unavailable; there is no silent CPU fallback.
+- Degradations: `<large_output_root>/pedcp90/degradation/full/`.
+- IQA output: `<large_output_root>/pedcp90/iqa_metrics/production_all/`.
+- Device: `cuda` (FP32, TF32 disabled); CPU requires `--device cpu`.
 - Workers: `pedcp.workers` (currently 16); threads per worker: 1.
 - Channels: IllumAGP, IllumDNA, IllumER, IllumMito, IllumRNA.
-- Metrics: SSIM, PSNR, MAE, LPIPS, DISTS, foreground SSIM and foreground PSNR.
+- Metrics: SSIM, PSNR, MAE, LPIPS, DISTS, foreground SSIM, foreground PSNR and spectral PCC.
 
 Override with `--config`, `--reference`, `--degradation-root`, `--profiling-root`,
 `--output-root`, `--channels`, `--metrics`, `--device`, `--workers`,
 `--threads-per-worker`, or `--batch-size` (36 object/channel pairs by default,
 matching the existing metric specification).
-`--variants` accepts explicit
-completed collections; `--degradations` accepts production families.
-Selected
-sources/channels must belong to the frozen profiling cohort.
-A missing or changed
-cohort is an error, **never a trigger to resample**.
-`--limit-fovs` takes a
-deterministic subset of that cohort; it does not choose new objects.
 
 ## What a score means
 
