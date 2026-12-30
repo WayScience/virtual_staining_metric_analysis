@@ -40,7 +40,7 @@ def unit(x):
     return x / norm
 
 
-def well_profiles(*, per_line: int | None = None):
+def well_profiles(*, per_line: int | None = None, return_alignment=False):
     """Return aligned metadata, blur sigmas and unit descriptors (level × well × feature)."""
     paths = WorkflowPaths(load_project_config())
     _, positions = sample_cp(per_line=per_line)
@@ -49,7 +49,8 @@ def well_profiles(*, per_line: int | None = None):
     retained = qc.loc[qc.retained].set_index(IDS)
     positions = positions.loc[positions.index.isin(retained.index)]
     rows = retained.index.get_indexer(positions.index)
-    wells, average = well_average(retained.iloc[rows].reset_index())
+    sample = retained.iloc[rows]
+    wells, average = well_average(sample.reset_index())
 
     sources = pd.read_parquet(root / "source_qc.parquet").sort_values("source_index")
     sigma = [0.0]
@@ -72,11 +73,13 @@ def well_profiles(*, per_line: int | None = None):
         "CP": unit(np.concatenate(cp, axis=-1)),
         "MorphEm": unit(np.concatenate(groups, axis=-1)),
     }
+    if return_alignment:
+        return wells, np.asarray(sigma), profiles, sample, sources
     return wells, np.asarray(sigma), profiles
 
 
-def retrieval_map(wells, sigma, profiles, seed=42):
-    """Average full-ranking AP over eligible queries, not plate means."""
+def retrieval_map(wells, sigma, profiles, seed=42, *, per_query=False):
+    """Return eligible query APs or their well-weighted mean for each directed pair."""
     rng = np.random.default_rng(seed)
     parts = []
     for indices in wells.groupby("Metadata_Plate").indices.values():
@@ -108,6 +111,12 @@ def retrieval_map(wells, sigma, profiles, seed=42):
                     ap = (hits * precision).sum(axis=-1) / positives.clip(min=1)
                     for i, target in enumerate(TARGETS):
                         keep = eligible[i]
+                        if per_query:
+                            parts.extend(
+                                (backend, target, q, g, well, score)
+                                for well, score in zip(idx[keep], ap[i, keep])
+                            )
+                            continue
                         parts.append(
                             (
                                 backend,
@@ -120,6 +129,9 @@ def retrieval_map(wells, sigma, profiles, seed=42):
                             )
                         )
     keys = ["backend", "target", "query_sigma", "gallery_sigma"]
+    if per_query:
+        scores = pd.DataFrame(parts, columns=keys + ["well", "AP"])
+        return scores.join(wells[WELL].reset_index(drop=True), on="well").drop(columns="well")
     scores = pd.DataFrame(parts, columns=keys + ["eligible", "mAP", "random_mAP"])
     scores = scores.groupby(keys, as_index=False).sum()
     for name in ("mAP", "random_mAP"):
@@ -172,7 +184,7 @@ def _plot_strips(scores):
     return fig
 
 
-def plot_retrieval(scores, *, jitter=False):
+def plot_retrieval(scores, *, jitter=False, value_col="mAP", label=None):
     """Compare both backends on identical axes, one column per relevance target."""
     if jitter:
         return _plot_strips(scores)
@@ -181,18 +193,23 @@ def plot_retrieval(scores, *, jitter=False):
         for ax, target in zip(row, TARGETS):
             data = scores.loc[(scores.backend == backend) & (scores.target == target)]
             ax.set_title(f"{backend} · {target}")
-            matrix = data.pivot(index="query_sigma", columns="gallery_sigma", values="mAP")
-            image = ax.imshow(matrix, vmin=0, vmax=1, cmap="viridis")
+            matrix = data.pivot(index="query_sigma", columns="gallery_sigma", values=value_col)
+            signed = value_col != "mAP"
+            cmap = plt.get_cmap("RdBu_r" if signed else "viridis").with_extremes(bad=".9")
+            image = ax.imshow(matrix, vmin=-1 if signed else 0, vmax=1, cmap=cmap)
             ticks = [f"{s:.2f}" if s else "Ref" for s in matrix.index]
             ax.set(
-                xticks=range(len(ticks)),
+                xticks=range(len(matrix.columns)),
                 yticks=range(len(ticks)),
-                xticklabels=ticks,
+                xticklabels=[f"{s:.2f}" if s else "Ref" for s in matrix.columns],
                 yticklabels=ticks,
                 xlabel="Gallery σ (px)",
                 ylabel="Query σ (px)",
             )
             for (i, j), value in np.ndenumerate(matrix.to_numpy()):
+                if not np.isfinite(value):
+                    continue
+                dark = abs(value) > 0.55 if signed else value <= 0.55
                 ax.text(
                     j,
                     i,
@@ -200,7 +217,7 @@ def plot_retrieval(scores, *, jitter=False):
                     ha="center",
                     va="center",
                     fontsize=8,
-                    color="black" if value > 0.55 else "white",
+                    color="white" if dark else "black",
                 )
-    fig.colorbar(image, ax=axes, shrink=0.8, label="mAP")
+    fig.colorbar(image, ax=axes, shrink=0.8, label=label or value_col)
     return fig
